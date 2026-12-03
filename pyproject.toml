@@ -26,6 +26,9 @@ burndiff = "burndiff.cli:app"
 [dependency-groups]
 dev = ["pytest", "pytest-asyncio", "ruff"]
 
+[tool.hatch.build]
+artifacts = ["/src/burndiff/web/static/**"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/burndiff"]
 

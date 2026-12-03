@@ -43,6 +43,11 @@ GlobalDatabaseOption = Annotated[
         "--db", envvar="BURNDIFF_DB_PATH", help="Path to the local SQLite database."
     ),
 ]
+UIHostOption = Annotated[str, typer.Option(help="UI listen address.")]
+UIPortOption = Annotated[int, typer.Option(min=1, max=65535)]
+NoOpenOption = Annotated[
+    bool, typer.Option("--no-open", help="Do not launch a browser.")
+]
 
 
 @app.callback()
@@ -410,12 +415,29 @@ def compare(
 
 
 @app.command()
+def ui(
+    ctx: typer.Context,
+    host: UIHostOption = "127.0.0.1",
+    port: UIPortOption = 8788,
+    db: DatabaseOption = None,
+    no_open: NoOpenOption = False,
+) -> None:
+    """Serve the local read-only profiler and comparison UI."""
+    from .web.app import serve
+
+    serve(db or ctx.obj, host, port, open_browser=not no_open)
+
+
+@app.command()
 def demo(
     ctx: typer.Context,
     no_ui: Annotated[
         bool, typer.Option("--no-ui", help="Run the demo in the terminal.")
     ] = False,
     db: DatabaseOption = None,
+    host: UIHostOption = "127.0.0.1",
+    port: UIPortOption = 8788,
+    no_open: NoOpenOption = False,
 ) -> None:
     """Seed the local database with two synthetic workflow versions."""
     try:
@@ -425,6 +447,8 @@ def demo(
         _fail("Could not write the SQLite database.")
     console.print(Text(f"Demo {FLOW} · v1 run {ids['v1']} · v2 run {ids['v2']}"))
     console.print("burndiff compare v1 v2 --flow kandev-mvp")
+    if not no_ui:
+        ui(ctx, host=host, port=port, db=db, no_open=no_open)
 
 
 def _fail(message: str) -> typer.Exit:

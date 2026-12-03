@@ -205,11 +205,27 @@ def _top_deltas(left: list[RunBurn], right: list[RunBurn]) -> list[dict]:
     )[:10]
 
 
+def _sum_flamegraphs(nodes: list[FlameNode], name: str) -> FlameNode:
+    children = defaultdict(list)
+    for node in nodes:
+        for key, child in node.children.items():
+            children[key].append(child)
+    return FlameNode(
+        name,
+        direct_tokens=sum(node.direct_tokens for node in nodes),
+        quadratic_tokens=sum(node.quadratic_tokens for node in nodes),
+        quadratic_cost_usd=sum(node.quadratic_cost_usd for node in nodes),
+        children={key: _sum_flamegraphs(group, key) for key, group in children.items()},
+    )
+
+
 def compare(
     conn: sqlite3.Connection,
     a_ref: str,
     b_ref: str,
     flow: str | None = None,
+    *,
+    include_flamegraphs: bool = False,
 ) -> dict:
     flow, a_runs, b_runs = _select(workflow_runs(conn), a_ref, b_ref, flow)
     reports = {run.id: analyze_run(conn, run) for run in (*a_runs, *b_runs)}
@@ -219,7 +235,7 @@ def compare(
     grouped = len(left) > 1 or len(right) > 1
     comparison = _compare_metrics(a_metrics, b_metrics, grouped)
     stages = sorted({stage for sample in (*a_stages, *b_stages) for stage in sample})
-    return {
+    result = {
         "flow": flow,
         "mode": "group" if grouped else "single",
         "a_ref": a_ref,
@@ -237,3 +253,13 @@ def compare(
         },
         "flamegraph_deltas": _top_deltas(left, right),
     }
+    if include_flamegraphs:
+        result["flamegraphs"] = {
+            side: asdict(
+                runs[0].flamegraph
+                if len(runs) == 1
+                else _sum_flamegraphs([run.flamegraph for run in runs], ref)
+            )
+            for side, runs, ref in (("a", left, a_ref), ("b", right, b_ref))
+        }
+    return result

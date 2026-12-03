@@ -1,0 +1,22 @@
+x-burndiff: &burndiff
+  image: burndiff:local
+  build: .
+  volumes:
+    - burndiff-data:/data
+
+services:
+  proxy:
+    <<: *burndiff
+    command: ["proxy", "--host", "0.0.0.0"]
+    environment:
+      - BURNDIFF_UPSTREAM
+    ports:
+      - "127.0.0.1:8787:8787"
+  ui:
+    <<: *burndiff
+    command: ["ui", "--host", "0.0.0.0", "--no-open"]
+    ports:
+      - "127.0.0.1:8788:8788"
+
+volumes:
+  burndiff-data:

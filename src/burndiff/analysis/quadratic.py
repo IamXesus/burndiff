@@ -18,7 +18,7 @@ from .pricing import cost_usd
 from .prompt import prompt_blocks
 
 TOOL_OUTPUTS = {"tool_result", "file_read"}
-_DEFAULT_STAGE = "default"
+DEFAULT_STAGE = "default"
 
 
 @dataclass(frozen=True)
@@ -294,7 +294,7 @@ def analyze_run(conn: sqlite3.Connection, run: WorkflowRun) -> RunBurn:
         FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
         WHERE s.run_id IN ({placeholders}) ORDER BY s.id, t.turn_index
         """,
-        (_DEFAULT_STAGE, *run.run_ids),
+        (DEFAULT_STAGE, *run.run_ids),
     )
     repo = Repository(conn)
     sessions = []
