@@ -1,0 +1,6 @@
+{"type":"user","sessionId":"claude-demo","message":{"role":"user","content":"Read the fixture."}}
+{"type":"assistant","sessionId":"claude-demo","message":{"id":"msg_01","model":"demo-claude","content":[{"type":"text","text":"Reading it now."}],"usage":{"input_tokens":120,"cache_read_input_tokens":14500,"cache_creation_input_tokens":320,"output_tokens":45}}}
+{"type":"assistant","sessionId":"claude-demo","message":{"id":"msg_01","model":"demo-claude","content":[{"type":"tool_use","id":"tool-1","name":"Read","input":{"file_path":"fixtures/example.txt"}}],"usage":{"input_tokens":120,"cache_read_input_tokens":14500,"cache_creation_input_tokens":320,"output_tokens":45}}}
+{"type":"user","sessionId":"claude-demo","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":"Fixture contents."}]}}
+{"type":"system","subtype":"compact_boundary","sessionId":"claude-demo"}
+{"type":"assistant","sessionId":"claude-demo","isSidechain":true,"message":{"id":"msg_02","model":"demo-claude","content":[{"type":"text","text":"Sidechain response."}],"usage":{"input_tokens":20,"output_tokens":5}}}
