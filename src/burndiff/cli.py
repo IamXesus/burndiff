@@ -1,4 +1,4 @@
-"""Local transcript import and reports."""
+"""Local transcript import, HTTP capture and reports."""
 
 import sqlite3
 from contextlib import closing
@@ -34,7 +34,7 @@ GlobalDatabaseOption = Annotated[
 
 @app.callback()
 def options(ctx: typer.Context, db: GlobalDatabaseOption = None) -> None:
-    """Import and inspect local agent transcripts."""
+    """Capture, import and inspect local agent traces."""
     ctx.obj = db or DEFAULT_DB
 
 
@@ -80,8 +80,27 @@ def import_command(
 
 
 @app.command()
+def proxy(
+    ctx: typer.Context,
+    host: Annotated[str, typer.Option(help="Proxy listen address.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=1, max=65535)] = 8787,
+    db: DatabaseOption = None,
+    upstream: Annotated[
+        str | None, typer.Option(envvar="BURNDIFF_UPSTREAM", help="Override the upstream base URL.")
+    ] = None,
+) -> None:
+    """Forward model requests and capture local traces."""
+    from .proxy.server import serve
+
+    try:
+        serve(db or ctx.obj, host, port, upstream)
+    except ValueError as exc:
+        _fail(str(exc))
+
+
+@app.command()
 def runs(ctx: typer.Context, db: DatabaseOption = None) -> None:
-    """List completed imports and their token totals."""
+    """List captured runs and their token totals."""
     try:
         with closing(connect(db or ctx.obj)) as conn:
             rows = conn.execute(
@@ -92,7 +111,7 @@ def runs(ctx: typer.Context, db: DatabaseOption = None) -> None:
                 FROM runs AS r
                 LEFT JOIN sessions AS s ON s.run_id = r.id
                 LEFT JOIN turns AS t ON t.session_id = s.id
-                WHERE r.completed_at IS NOT NULL
+                WHERE r.completed_at IS NOT NULL OR r.source = 'proxy'
                 GROUP BY r.id ORDER BY r.id
                 """
             ).fetchall()
@@ -129,7 +148,7 @@ def inspect(
         with closing(connect(db or ctx.obj)) as conn:
             run = conn.execute(
                 "SELECT source, label, warning_count FROM runs WHERE id = ? "
-                "AND completed_at IS NOT NULL",
+                "AND (completed_at IS NOT NULL OR source = 'proxy')",
                 (run_id,),
             ).fetchone()
             rows = conn.execute(

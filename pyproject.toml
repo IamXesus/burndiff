@@ -9,6 +9,7 @@ description = "Inspect model calls and token usage from local agent transcripts"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "anyio",
     "fastapi",
     "uvicorn",
     "httpx",
@@ -16,6 +17,7 @@ dependencies = [
     "rich",
     "tiktoken",
     "zstandard",
+    "ijson>=3.6.0",
 ]
 
 [project.scripts]

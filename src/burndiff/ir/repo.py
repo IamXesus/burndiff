@@ -3,6 +3,7 @@
 import hashlib
 import sqlite3
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 import zstandard
 
@@ -19,8 +20,11 @@ class Repository:
         self.conn = conn
         self.compressor = zstandard.ZstdCompressor()
 
+    def _transaction(self):
+        return nullcontext() if self.conn.in_transaction else self.conn
+
     def upsert_run(self, source: str, source_key: str, label: str) -> sqlite3.Row:
-        with self.conn:
+        with self._transaction():
             self.conn.execute(
                 "INSERT INTO runs (source, source_key, label) VALUES (?, ?, ?) "
                 "ON CONFLICT (source, source_key) DO NOTHING",
@@ -66,8 +70,14 @@ class Repository:
         data = text.encode("utf-8")
         digest = hashlib.sha256(data).hexdigest()
         compressed = self.compressor.compress(data)
-        with self.conn:
+        with self._transaction():
             return self._blob(digest, compressed, len(data))
+
+    def read_blob(self, blob_id: int) -> bytes:
+        payload = self.conn.execute(
+            "SELECT zstd_payload FROM blobs WHERE id = ?", (blob_id,)
+        ).fetchone()[0]
+        return zstandard.ZstdDecompressor().decompress(payload)
 
     def write_turns(self, run_id: int, turns: Sequence[Turn]) -> None:
         # Prepare redacted, compressed payloads before taking the SQLite writer lock.
@@ -94,7 +104,7 @@ class Repository:
                 )
             rows.append((turn, blocks))
 
-        with self.conn:
+        with self._transaction():
             session_ids = {}
             for turn, blocks in rows:
                 if turn.session not in session_ids:
@@ -182,7 +192,7 @@ class Repository:
         return row[0] if row is not None else None
 
     def complete_run(self, run_id: int, warning_count: int) -> None:
-        with self.conn:
+        with self._transaction():
             self.conn.execute(
                 "UPDATE runs SET completed_at = CURRENT_TIMESTAMP, warning_count = ? "
                 "WHERE id = ? AND completed_at IS NULL",
