@@ -17,3 +17,76 @@ jobs:
       - run: uv sync --locked --python 3.12
       - run: uv run --locked ruff check
       - run: uv run --locked pytest
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - run: pnpm --dir ui install --frozen-lockfile
+      - run: pnpm --dir ui typecheck
+      - run: pnpm --dir ui test
+      - run: pnpm --dir ui build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-static
+          path: src/burndiff/web/static/
+          if-no-files-found: error
+
+  package:
+    name: Wheel and sdist
+    needs: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-static
+          path: src/burndiff/web/static/
+      - run: uv build --python 3.12
+      - name: Check that the wheel and sdist bundle the app
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from tarfile import open as open_tar
+          from zipfile import ZipFile
+
+          base = "burndiff/web/static/"
+          with ZipFile(next(Path("dist").glob("*.whl"))) as wheel:
+              static = {name for name in wheel.namelist() if name.startswith(base)}
+          assert base + "index.html" in static, static
+          for extension in (".js", ".css"):
+              assert any(name.endswith(extension) for name in static), static
+          with open_tar(next(Path("dist").glob("*.tar.gz"))) as sdist:
+              paths = {name.split("/", 1)[-1] for name in sdist.getnames()}
+          assert {"src/" + name for name in static} <= paths
+          PY
+      - name: Run the offline demo from the installed wheel
+        env:
+          TIKTOKEN_CACHE_DIR: ''
+        run: |
+          uvx --python 3.12 --from dist/*.whl burndiff demo --no-ui --db "$RUNNER_TEMP/burndiff.db"
+          uvx --offline --python 3.12 --from dist/*.whl burndiff demo --no-ui --db "$RUNNER_TEMP/burndiff.db"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-distributions
+          path: dist/
+          if-no-files-found: error
+
+  docker:
+    name: Docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config --quiet
+      - run: docker build -t burndiff:ci .
+      - run: docker run --rm --network none burndiff:ci demo --no-ui

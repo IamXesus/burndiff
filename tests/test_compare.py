@@ -163,6 +163,9 @@ def test_stage_shards_merge_and_flamegraph_deltas_align_by_path(monkeypatch):
             if block.kind == "file_read"
         ] == pytest.approx([18.75, 18.75])
         result = compare(conn, "v1", "v2")
+        # A second baseline run contributes the same plan frame as the first.
+        _capture(repo, name="C", stage="plan", usage=Usage(100), request=request)
+        grouped = compare(conn, "v1", "v2", include_flamegraphs=True)
     assert result["a"]["re_reads"] == 1
     assert result["stages"]["dev"]["delta"]["re_reads"] == -1
     leaf = next(
@@ -172,3 +175,8 @@ def test_stage_shards_merge_and_flamegraph_deltas_align_by_path(monkeypatch):
     )
     assert leaf["direct_tokens"] == leaf["quadratic_tokens"] == -9
     assert leaf["quadratic_cost_usd"] == pytest.approx(-0.000027)
+    graph = grouped["flamegraphs"]["a"]
+    assert grouped["mode"] == "group"
+    assert graph["quadratic_tokens"] == 3 * run.flamegraph.children["plan"].quadratic_tokens
+    plan_read = graph["children"]["plan"]["children"]["file_read"]["children"]["a.py"]
+    assert plan_read["quadratic_tokens"] == 18

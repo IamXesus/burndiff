@@ -8,3 +8,5 @@ src/burndiff/web/static/
 *.db
 *.db-shm
 *.db-wal
+
+/ui/node_modules/

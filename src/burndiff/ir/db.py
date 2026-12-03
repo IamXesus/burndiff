@@ -85,17 +85,24 @@ CREATE INDEX IF NOT EXISTS ix_blocks_content ON blocks(content_hash);
 """
 
 
-def connect(path: str | Path) -> sqlite3.Connection:
-    if path != ":memory:":
-        path = Path(path).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+def connect(path: str | Path, *, read_only: bool = False) -> sqlite3.Connection:
+    if read_only:
+        # A request owns the connection, but FastAPI may open and close it on
+        # different worker threads. WAL readers use the committed snapshot.
+        uri = Path(path).expanduser().resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    else:
+        if path != ":memory:":
+            path = Path(path).expanduser()
+            path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.executescript(SCHEMA)
+        if not read_only:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.executescript(SCHEMA)
     except sqlite3.Error:
         conn.close()
         raise

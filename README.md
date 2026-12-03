@@ -1,7 +1,44 @@
 # burndiff
 
-`burndiff` импортирует локальные транскрипты агентов в SQLite и показывает расход
-токенов по вызовам модели. Требуется Python 3.12 или новее.
+`burndiff` импортирует локальные транскрипты агентов в SQLite, записывает вызовы
+через HTTP-прокси и показывает, что увеличивает расход токенов и сбрасывает
+кэш. Для установки wheel требуется Python 3.12 или новее. Интерфейс уже входит
+в wheel и работает локально после установки.
+
+## Быстрый старт
+
+Скачайте wheel из артефактов сборки или соберите его из исходников, как описано
+ниже. В командах подставьте путь к своему wheel.
+
+```sh
+uvx --from ./dist/burndiff-0.1.0-py3-none-any.whl burndiff demo
+# Или установите wheel в активное Python-окружение
+pip install ./dist/burndiff-0.1.0-py3-none-any.whl
+burndiff demo
+```
+
+`demo` открывает Profiler на http://127.0.0.1:8788 с синтетическим прогоном
+`v1`. Перейдите в Compare для сравнения `v1` и `v2`. Используйте `--no-open`
+для запуска сервера без открытия браузера или `--no-ui` для записи демо в БД
+без сервера. Для просмотра существующих прогонов запустите `burndiff ui`.
+У `demo` и `ui` можно задать `--host`, `--port` и `--db`. Обновите страницу
+после нового импорта или захвата, чтобы перечитать список прогонов.
+
+![Profiler на синтетическом прогоне v1](docs/profiler-demo.png)
+
+### Docker Compose
+
+```sh
+docker compose up --build -d
+docker compose run --rm ui demo --no-ui
+```
+
+Откройте http://127.0.0.1:8788. Прокси доступен на http://127.0.0.1:8787.
+Сервисы используют общий том `burndiff-data` и базу `/data/burndiff.db`.
+Оба порта по умолчанию опубликованы на loopback. У прокси отключён
+access-log Uvicorn, включая URL запросов Gemini с параметром `key`.
+
+### Импорт из рабочей копии
 
 ```sh
 uv sync
@@ -35,12 +72,22 @@ compact boundaries и sidechain-сессии. Поддерживаемое по�
 синтетической фикстуре. [Сессии](https://code.claude.com/docs/en/agent-sdk/sessions)
 · [Учёт токенов](https://code.claude.com/docs/en/agent-sdk/cost-tracking)
 
-## Проверки
+## Сборка и проверки
 
 ```sh
+pnpm --dir ui install --frozen-lockfile
+pnpm --dir ui typecheck
+pnpm --dir ui test
+pnpm --dir ui build
 uv run ruff check
 uv run pytest
+uv build
 ```
+
+Для сборки интерфейса используйте Node.js 24 и pnpm 10.33.2. Vite пишет бандл
+в `src/burndiff/web/static/`. `uv build` включает его в wheel и sdist.
+GitHub Actions сохраняет бандл в артефакте `frontend-static`, а wheel и sdist
+в `python-distributions`.
 
 ## Прокси
 
@@ -55,8 +102,15 @@ Anthropic Messages (`/v1/messages`) и Gemini (`/v1beta/models/<model>:generateC
 выбирает официальный endpoint по пути. Для локального mock-сервера или CPA
 передайте `--upstream http://127.0.0.1:8080` или `BURNDIFF_UPSTREAM`.
 
-Префикс `/t/flow=kandev,ver=v12,stage=plan,run=task-42/v1/chat/completions`
-помечает вызов. Те же значения можно передать в заголовках `X-BurnDiff-Flow`,
+Для Kandev и CPA задайте один `flow`, `ver` и `run` для всех шагов задачи.
+Меняйте `stage` между `plan`, `dev` и `review`. Пример полного endpoint
+для этапа Plan:
+
+```text
+http://127.0.0.1:8787/t/flow=kandev,ver=v12,stage=plan,run=task-42/v1/chat/completions
+```
+
+Те же значения можно передать в заголовках `X-BurnDiff-Flow`,
 `X-BurnDiff-Ver`, `X-BurnDiff-Stage` и `X-BurnDiff-Run`. Приоритет у URL,
 затем у заголовков. Значение по умолчанию для каждого из четырёх тегов —
 `default`. Тег `session` или `X-BurnDiff-Session` явно связывает вызовы.
@@ -117,3 +171,25 @@ compaction или до конца сессии. Для прокси состав
 Метрика `cached_tokens` учитывает чтение из кэша, а `cache_write_tokens`
 показывает запись отдельным счётчиком. `quadratic_tool_waste_tokens` показывает
 токены повторной передачи результатов инструментов.
+
+В Profiler щёлкните по сегменту флеймграфа, чтобы перейти к этапу, категории
+или инструменту. На временной шкале красные ромбы обозначают подтверждённые
+срывы кэша. Ромб открывает причину, JSONPath и unified diff с пятью строками
+контекста при наличии префикса, а также потерянные токены и стоимость.
+Сводка и находки относятся ко всему прогону или выбранному этапу. Шкала
+показывает вызовы одной выбранной сессии.
+
+Compare показывает абсолютную дельту B−A и относительную дельту к A.
+Если база равна нулю или значение неизвестно, относительная дельта выводится
+как `—`. Для групп можно переключать медиану и p90 в таблице, а флеймграфы
+показывают сумму по прогонам. `Cost $` во флеймграфе измеряет атрибутированную
+стоимость входа, а `Total cost` в сводке включает выход.
+
+Доступные read-only маршруты описаны в `/openapi.json`. `GET /api/runs`
+возвращает канонические ID прогонов. По ним доступны сводка
+`/api/runs/{run_id}`, находки `/api/runs/{run_id}/findings` и флеймграф
+`/api/runs/{run_id}/flamegraph?stage=plan&metric=quadratic_tokens`.
+Поле `value` каждого узла флеймграфа содержит значение выбранной метрики.
+Вызовы сессии доступны в `/api/sessions/{session_id}/timeline`, diff по ID
+вызова в `/api/turns/{turn_id}/cache-diff`, а сравнение в
+`/api/compare?a=v1&b=v2&flow=kandev-mvp`.
