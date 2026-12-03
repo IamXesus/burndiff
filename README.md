@@ -41,3 +41,40 @@ compact boundaries и sidechain-сессии. Поддерживаемое по�
 uv run ruff check
 uv run pytest
 ```
+
+## Прокси
+
+```sh
+uv run burndiff proxy --host 127.0.0.1 --port 8787 --db ~/.burndiff/burndiff.db
+```
+
+Укажите в клиенте локальный endpoint вместо URL провайдера. Поддерживаются
+OpenAI Chat (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`),
+Anthropic Messages (`/v1/messages`) и Gemini (`/v1beta/models/<model>:generateContent`
+или `:streamGenerateContent`, включая `?alt=sse`). По умолчанию прокси
+выбирает официальный endpoint по пути. Для локального mock-сервера или CPA
+передайте `--upstream http://127.0.0.1:8080` или `BURNDIFF_UPSTREAM`.
+
+Префикс `/t/flow=kandev,ver=v12,stage=plan,run=task-42/v1/chat/completions`
+помечает вызов. Те же значения можно передать в заголовках `X-BurnDiff-Flow`,
+`X-BurnDiff-Ver`, `X-BurnDiff-Stage` и `X-BurnDiff-Run`. Приоритет у URL,
+затем у заголовков. Значение по умолчанию для каждого из четырёх тегов —
+`default`. Тег `session` или `X-BurnDiff-Session` явно связывает вызовы.
+Прокси убирает служебный префикс и заголовки BurnDiff перед отправкой upstream.
+
+Клиент получает исходное тело ответа с upstream `Content-Encoding`. Прокси
+отдельно распаковывает gzip, deflate и zstd для анализа, сохраняет до 16 MiB
+очищенного JSON-запроса и анализирует первые 4 MiB распакованного ответа
+для архива. Usage в SSE разбирается до конца потока. Усечённый обычный JSON
+помечается как `truncated`, а для OpenAI Chat SSE без usage используется
+офлайн-оценка. Очистка данных для SQLite и запись выполняются после отправки
+ответа. Сохранённые сессии доступны в `burndiff runs` и `burndiff inspect`.
+
+`cost_usd` рассчитывается по встроенной таблице для известных моделей.
+Для новых импортов и прокси-вызовов подтверждение срыва кэша опирается на
+счётчики провайдера для обоих ходов. Сумма токенов, прочитанных из кэша и
+записанных в него на предыдущем ходе, должна быть не менее 1024. Текущий ход
+должен прочитать менее 80% этой суммы. Когда оба префикса доступны, отчёт
+хранит первый изменившийся JSONPath и unified diff. Стоимость потери
+отражает разницу между ценой обычного и кэшированного входа для потерянных
+токенов.

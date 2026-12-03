@@ -122,7 +122,12 @@ def read_turns(records: Iterable[dict]) -> Iterator[Turn]:
                 state.queued = []
                 state.compacted = False
                 state.calls.clear()
-            current.usage = current.usage or _usage(message)
+            if current.usage is None:
+                current.usage = _usage(message)
+                cache = obj(obj(message.get("usage")).get("cache_creation"))
+                long_write = number(cache.get("ephemeral_1h_input_tokens"))
+                if current.usage is not None and long_write:
+                    current.meta = {"cache_write_1h_tokens": long_write}
             current.blocks.extend(_blocks(message.get("content"), "assistant", state))
         elif kind == "user":
             for block in _blocks(message.get("content"), "user", state):

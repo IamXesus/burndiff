@@ -9,6 +9,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import BinaryIO
 
+from burndiff.analysis.cache_diff import PreviousCall, analyze_cache
+from burndiff.analysis.pricing import cost_usd
 from burndiff.ir.models import Block, Usage
 from burndiff.ir.repo import Repository
 from burndiff.ir.tokens import count_tokens
@@ -179,7 +181,18 @@ def import_file(
             if source is Format.CODEX
             else readers[source](records)
         )
+        previous_calls = {}
         for turn in turns:
+            assert turn.usage is not None
+            turn.cost_usd = cost_usd(
+                turn.model, turn.usage, (turn.meta or {}).get("cache_write_1h_tokens", 0)
+            )
+            key = (turn.session.source_session_id, turn.session.is_sidechain)
+            if previous := previous_calls.get(key):
+                analyze_cache(turn, previous)
+            previous_calls[key] = PreviousCall(
+                turn.usage, turn.timestamp, is_compaction=turn.is_compaction
+            )
             batch.append(turn)
             if len(batch) >= 16 or records.bytes_read - batch_start >= 4 * 1024 * 1024:
                 _check_unchanged(stream, before)
