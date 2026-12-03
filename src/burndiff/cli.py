@@ -1,7 +1,9 @@
 """Local transcript import, HTTP capture and reports."""
 
+import json
 import sqlite3
 from contextlib import closing
+from dataclasses import asdict
 from itertools import groupby
 from pathlib import Path
 from typing import Annotated
@@ -11,7 +13,18 @@ from rich import box
 from rich.console import Console
 from rich.table import Column, Table
 from rich.text import Text
+from rich.tree import Tree
 
+from .analysis.compare import Metrics, summarize
+from .analysis.compare import compare as compare_runs
+from .analysis.detectors import (
+    file_reread,
+    schema_tax,
+    thrashing_loop,
+    tool_output_explosion,
+)
+from .analysis.quadratic import FlameNode, RunBurn, analyze_run, workflow_runs
+from .demo import FLOW, seed_demo
 from .importers.base import Format, ImportError, import_file
 from .ir.db import connect
 from .ir.repo import Repository
@@ -86,7 +99,10 @@ def proxy(
     port: Annotated[int, typer.Option(min=1, max=65535)] = 8787,
     db: DatabaseOption = None,
     upstream: Annotated[
-        str | None, typer.Option(envvar="BURNDIFF_UPSTREAM", help="Override the upstream base URL.")
+        str | None,
+        typer.Option(
+            envvar="BURNDIFF_UPSTREAM", help="Override the upstream base URL."
+        ),
     ] = None,
 ) -> None:
     """Forward model requests and capture local traces."""
@@ -212,6 +228,203 @@ def inspect(
             )
             table.add_row(*(Text(str(value)) for value in values))
         console.print(table)
+
+
+def _value(value: float | dict | None) -> str:
+    if isinstance(value, dict):
+        return " / ".join(_value(value[key]) for key in ("median", "p90"))
+    if value is None:
+        return "—"
+    return (
+        f"{value:,.6f}".rstrip("0").rstrip(".")
+        if isinstance(value, float)
+        else f"{value:,}"
+    )
+
+
+def _metric_table(title: str, *columns: tuple[str, dict]) -> Table:
+    table = Table(
+        "Metric",
+        *(Column(Text(label), justify="right") for label, _ in columns),
+        title=Text(title),
+        box=box.SIMPLE,
+    )
+    for metric in asdict(Metrics()):
+        table.add_row(metric, *(_value(values[metric]) for _, values in columns))
+    return table
+
+
+def _flame_tree(node: FlameNode) -> Tree:
+    tree = Tree(
+        Text(
+            f"{node.name} · {node.direct_tokens:,} direct · "
+            f"{node.quadratic_tokens:,} quadratic · ${_value(node.quadratic_cost_usd)}"
+        )
+    )
+    for child in node.children.values():
+        tree.add(_flame_tree(child))
+    return tree
+
+
+def _findings(run: RunBurn) -> None:
+    table = Table("Detector", "Finding", box=box.SIMPLE)
+    for finding in tool_output_explosion(run):
+        block = finding.block
+        location = block.target_path or block.tool_name or block.kind
+        table.add_row(
+            "tool_output_explosion",
+            Text(
+                f"{location} · {block.quadratic_tokens:,} tok · ${_value(block.quadratic_cost_usd)}"
+                f" · {block.session_percent:.1f}% of session / {block.run_percent:.1f}% of run"
+                f" · save {finding.saved_tokens:,} tok / ${_value(finding.saved_cost_usd)}\n{block.preview}"
+            ),
+        )
+    for finding in file_reread(run):
+        flags = []
+        if finding.post_compaction:
+            flags.append("post_compaction")
+        if finding.cross_subagent:
+            flags.append("cross_subagent")
+        table.add_row(
+            "file_reread",
+            Text(
+                " · ".join(
+                    [
+                        finding.target_path,
+                        f"{finding.count} reads",
+                        *flags,
+                    ]
+                )
+            ),
+        )
+    for finding in thrashing_loop(run):
+        reason = "repeated arguments" if finding.repeated_args else "consecutive errors"
+        table.add_row(
+            "thrashing_loop",
+            Text(f"{finding.tool_name} · {len(finding.calls)} · {reason}"),
+        )
+    for finding in schema_tax(run):
+        unused = ", ".join(finding.unused_tools) or "—"
+        table.add_row(
+            "schema_tax",
+            Text(
+                f"session {finding.session_id} · {finding.input_percent:.2f}% · unused {unused}"
+            ),
+        )
+    if table.row_count:
+        console.print(table)
+
+
+@app.command()
+def report(
+    ctx: typer.Context,
+    run_id: Annotated[int, typer.Argument(min=1)],
+    db: DatabaseOption = None,
+) -> None:
+    """Show quadratic attribution, waste findings and confirmed cache busts."""
+    try:
+        with closing(connect(db or ctx.obj)) as conn:
+            conn.execute("BEGIN")
+            run = next(
+                (run for run in workflow_runs(conn) if run_id in run.run_ids), None
+            )
+            if run is None:
+                _fail(f"Run {run_id} was not found.")
+            burn = analyze_run(conn, run)
+    except (OSError, sqlite3.Error):
+        _fail("Could not read the SQLite database.")
+    metrics, _ = summarize(burn)
+    console.print(
+        _metric_table(f"Run {run.id} · {run.label}", ("Total", asdict(metrics)))
+    )
+    console.print(_flame_tree(burn.flamegraph))
+    _findings(burn)
+    if metrics.cache_busts_count:
+        table = Table(
+            "Session", "Turn", "Cache bust", "Path", "Wasted tok", "USD", box=box.SIMPLE
+        )
+        for session in burn.sessions:
+            for turn in session.turns:
+                if turn["cache_bust_confirmed"] == 1:
+                    table.add_row(
+                        str(session.id),
+                        str(turn["turn_index"]),
+                        Text(turn["cache_bust_reason"] or "—"),
+                        Text(turn["cache_bust_jsonpath"] or "префикс недоступен"),
+                        _value(turn["cache_bust_wasted_tokens"]),
+                        _value(turn["cache_bust_cost_usd"]),
+                    )
+        console.print(table)
+
+
+@app.command()
+def compare(
+    ctx: typer.Context,
+    a_ref: Annotated[str, typer.Argument(help="Baseline run ID or version.")],
+    b_ref: Annotated[str, typer.Argument(help="Candidate run ID or version.")],
+    flow: Annotated[
+        str | None, typer.Option(help="Workflow for version lookup.")
+    ] = None,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Emit JSON instead of tables.")
+    ] = False,
+    db: DatabaseOption = None,
+) -> None:
+    """Compare two runs or benchmark two groups of workflow runs."""
+    try:
+        with closing(connect(db or ctx.obj)) as conn:
+            conn.execute("BEGIN")
+            result = compare_runs(conn, a_ref, b_ref, flow)
+    except (OSError, sqlite3.Error):
+        _fail("Could not read the SQLite database.")
+    except ValueError as exc:
+        _fail(str(exc))
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False))
+        return
+
+    label = result["flow"] or "Compare"
+    if result["mode"] == "group":
+        label += " · median / p90"
+    for title, metrics in [(label, result), *result["stages"].items()]:
+        console.print(
+            _metric_table(
+                title,
+                (a_ref, metrics["a"]),
+                (b_ref, metrics["b"]),
+                ("Δ B−A", metrics["delta"]),
+            )
+        )
+    if result["flamegraph_deltas"]:
+        table = Table(
+            "Flamegraph path", "Δ Direct", "Δ Quadratic", "Δ USD", box=box.SIMPLE
+        )
+        for node in result["flamegraph_deltas"]:
+            table.add_row(
+                Text(" → ".join(node["path"])),
+                _value(node["direct_tokens"]),
+                _value(node["quadratic_tokens"]),
+                _value(node["quadratic_cost_usd"]),
+            )
+        console.print(table)
+
+
+@app.command()
+def demo(
+    ctx: typer.Context,
+    no_ui: Annotated[
+        bool, typer.Option("--no-ui", help="Run the demo in the terminal.")
+    ] = False,
+    db: DatabaseOption = None,
+) -> None:
+    """Seed the local database with two synthetic workflow versions."""
+    try:
+        with closing(connect(db or ctx.obj)) as conn:
+            ids = seed_demo(Repository(conn))
+    except (OSError, sqlite3.Error):
+        _fail("Could not write the SQLite database.")
+    console.print(Text(f"Demo {FLOW} · v1 run {ids['v1']} · v2 run {ids['v2']}"))
+    console.print("burndiff compare v1 v2 --flow kandev-mvp")
 
 
 def _fail(message: str) -> typer.Exit:
