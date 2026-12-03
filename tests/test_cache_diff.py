@@ -21,9 +21,14 @@ def _analyze(
     provider="anthropic",
     input_total=20_000,
     compact=False,
+    previous_source="provider",
+    current_source="provider",
 ):
     previous = PreviousCall(
-        Usage(input_total, 1, read, write), START.isoformat(), before, ttl
+        Usage(input_total, 1, read, write, previous_source),
+        START.isoformat(),
+        before,
+        ttl,
     )
     turn = Turn(
         Session(),
@@ -31,7 +36,7 @@ def _analyze(
         provider,
         timestamp=(START + timedelta(seconds=elapsed)).isoformat(),
         model="claude-sonnet-4-20250514",
-        usage=Usage(20_000, 10, current),
+        usage=Usage(20_000, 10, current, source=current_source),
         is_compaction=compact,
     )
     analyze_cache(turn, previous, after)
@@ -86,6 +91,27 @@ def test_strict_eighty_percent_threshold():
     assert lower.cache_bust_confirmed
     assert lower.cache_bust_wasted_tokens == 206
     assert _analyze(None, None, read=1024, write=0).cache_bust_confirmed
+
+
+@pytest.mark.parametrize(
+    ("previous_source", "current_source"),
+    [("provider", "estimated"), ("provider", "truncated"), ("truncated", "provider")],
+)
+def test_cache_loss_requires_provider_usage_on_both_turns(
+    previous_source, current_source
+):
+    turn = _analyze(
+        {"system": "s1"},
+        {"system": "s2"},
+        read=2000,
+        write=0,
+        previous_source=previous_source,
+        current_source=current_source,
+    )
+    assert not turn.cache_bust_confirmed
+    assert turn.cache_bust_reason == "prefix_drift_unconfirmed"
+    assert turn.cache_bust_jsonpath == "system[0]"
+    assert turn.cache_bust_wasted_tokens is turn.cache_bust_cost_usd is None
 
 
 @pytest.mark.parametrize(

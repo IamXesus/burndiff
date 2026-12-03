@@ -99,7 +99,11 @@ def _store(
         if previous is not None:
             turn.meta["previous_turn_id"] = previous["id"]
             turn.session = Session(previous["source_session_id"])
-            turn.turn_index = previous["turn_index"] + 1
+            # A branch can refer to an older call. Always append to its session.
+            turn.turn_index = conn.execute(
+                "SELECT MAX(turn_index) + 1 FROM turns WHERE session_id = ?",
+                (previous["session_id"],),
+            ).fetchone()[0]
             prev_request = None
             if (
                 previous["req_blob_id"] is not None

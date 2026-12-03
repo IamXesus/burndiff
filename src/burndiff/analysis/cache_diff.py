@@ -193,8 +193,11 @@ def analyze_cache(
     usage = turn.usage
     assert usage is not None
     baseline = previous.usage.cached_read_tokens + previous.usage.cache_write_tokens
-    confirmed = baseline >= 1024 and usage.cached_read_tokens * 5 < baseline * 4
-    if not confirmed and baseline >= 1024:
+    comparable = (
+        baseline >= 1024 and previous.usage.source == usage.source == "provider"
+    )
+    confirmed = comparable and usage.cached_read_tokens * 5 < baseline * 4
+    if comparable and not confirmed:
         return
 
     if (

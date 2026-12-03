@@ -173,16 +173,50 @@ async def test_large_response_keeps_tail_and_only_sse_yields_usage(
         headers = {
             "content-type": "text/event-stream" if event_stream else "application/json"
         }
+        data = json.loads(await request.aread())
+        if len(data["messages"]) == 2:
+            baseline = json.dumps(
+                {"usage": {**counts, "prompt_tokens_details": {"cached_tokens": 1500}}}
+            ).encode()
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                stream=Stream([baseline]),
+            )
         return httpx.Response(200, headers=headers, stream=Stream(chunks))
 
     async with _proxy(db, upstream) as client:
-        response = await client.post(CHAT, json={"model": "gpt-4.1"})
+        history = [_message("user", "u1")]
+        seed = await client.post(
+            CHAT,
+            json={"model": "gpt-4.1", "messages": [_message("system", "s1"), *history]},
+        )
+        response = await client.post(
+            CHAT,
+            json={
+                "model": "gpt-4.1",
+                "messages": [
+                    _message("system", "s2"),
+                    *history,
+                    _message("user", "u2"),
+                ],
+            },
+        )
+    assert seed.status_code == response.status_code == 200
     assert response.content == b"".join(chunks)
-    (turn,) = _rows(db)
+    previous, turn = _rows(db)
+    assert previous["cached_read_tokens"] == 1500
+    assert turn["session_id"] == previous["session_id"]
     assert turn["usage_source"] == ("provider" if event_stream else "truncated")
     assert turn["input_tokens"] == (2000 if event_stream else 0)
     assert turn["output_tokens"] == (15 if event_stream else 0)
     assert json.loads(turn["meta_json"])["response_truncated"]
+    assert turn["cache_bust_confirmed"] == int(event_stream)
+    assert turn["cache_bust_reason"] == (
+        "system_changed" if event_stream else "prefix_drift_unconfirmed"
+    )
+    if not event_stream:
+        assert turn["cache_bust_wasted_tokens"] is turn["cache_bust_cost_usd"] is None
 
 
 @pytest.mark.asyncio
@@ -412,6 +446,18 @@ async def test_anthropic_lineage_isolates_parallel_runs_and_skips_tied_prefixes(
             "run": "task-42",
         }
 
+        edited = [u1, _message("assistant", "a1 edited"), _message("user", "u2")]
+        assert (await submit("A3", "s3", edited)).status_code == 200
+        revision = _rows(db)[-1]
+        assert revision["source_turn_id"] == "A3"
+        assert revision["session_id"] == records["A1"]["session_id"]
+        assert revision["turn_index"] == records["A2"]["turn_index"] + 1
+        assert (
+            json.loads(revision["meta_json"])["previous_turn_id"] == records["A1"]["id"]
+        )
+        assert revision["cache_bust_wasted_tokens"] == 8000
+        assert '-    "s1"\n+    "s3"\n' in revision["cache_bust_diff"]
+
         # Equal-length roots are independent, even when their message bytes match.
         await submit("duplicate", "s3", [u1], [{"name": "new"}])
         await submit("ambiguous", "s4", [u1, _message("user", "new branch")])
@@ -469,13 +515,17 @@ async def test_responses_previous_id_and_explicit_session_precede_prefix_matchin
         await submit(
             "resp_d", 0, "no common history", previous="resp_a", session="explicit"
         )
-    a, b, c, d = _rows(db)
+        await submit("resp_e", 0, "branch from a", previous="resp_a")
+    a, b, c, d, e = _rows(db)
     assert a["session_id"] == c["session_id"]
     assert c["cache_bust_confirmed"] == 1
     assert c["cache_bust_reason"] == "prefix_unavailable"
     assert c["cache_bust_diff"] is c["cache_bust_jsonpath"] is None
     assert b["session_id"] == d["session_id"]
     assert json.loads(d["meta_json"])["previous_turn_id"] == b["id"]
+    assert e["session_id"] == a["session_id"]
+    assert e["turn_index"] == c["turn_index"] + 1
+    assert json.loads(e["meta_json"])["previous_turn_id"] == a["id"]
 
 
 def test_import_cli_calculates_prices_and_adjacent_transcript_cache_diff(tmp_path):
