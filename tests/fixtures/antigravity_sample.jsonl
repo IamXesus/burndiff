@@ -1,0 +1,7 @@
+{"type":"USER_INPUT","session_id":"trajectory-demo","text":"Read the fixture and run two checks."}
+{"type":"PLANNER_RESPONSE","session_id":"trajectory-demo","id":"planner-1","planner_response":{"model":"demo-model","input_tokens":9839,"cache_read_tokens":32872,"output_tokens":502,"text":"I will run three tools.","tool_calls":[{"name":"read_file","arguments":{"Path":"fixtures/example.txt"}},{"name":"search","arguments":{"query":"fixture"}},{"name":"check","arguments":{"target":"fixture"}}]}}
+{"type":"GENERIC","generic":{"result":"Fixture contents."}}
+{"type":"GENERIC","generic":{"result":"One match."}}
+{"type":"GENERIC","generic":{"result":"Check complete."}}
+{"type":"CHECKPOINT"}
+{bad json

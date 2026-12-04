@@ -1,0 +1,401 @@
+"""Expose existing workflow analysis over read-only SQLite snapshots."""
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from dataclasses import asdict
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+
+from burndiff.analysis.compare import compare, summarize
+from burndiff.analysis.detectors import (
+    FindingImpact,
+    file_reread,
+    schema_tax,
+    thrashing_loop,
+    tool_output_explosion,
+)
+from burndiff.analysis.pricing import (
+    PricingCatalog,
+    load_pricing,
+    resolve_bust_cost,
+    resolve_turn_cost,
+    turn_usage,
+    wasted_usd,
+)
+from burndiff.analysis.quadratic import (
+    DEFAULT_STAGE,
+    TURN_CONTEXT_SQL,
+    BlockBurn,
+    FlameNode,
+    RunBurn,
+    WorkflowRun,
+    analyze_run,
+    workflow_runs,
+)
+from burndiff.ir.db import connect
+
+router = APIRouter(prefix="/api")
+type Metric = Literal["quadratic_tokens", "cost_usd", "direct_tokens"]
+_TURN_FIELDS = (
+    "id",
+    "session_id",
+    "turn_index",
+    "timestamp",
+    "provider",
+    "model",
+    "input_tokens",
+    "cached_read_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+    "cache_bust_confirmed",
+    "cache_bust_reason",
+    "cache_bust_wasted_tokens",
+    "is_compaction",
+    "usage_source",
+)
+_TURN_SQL = ", ".join(
+    f"t.{field}" for field in (*_TURN_FIELDS, "cost_usd", "cache_bust_cost_usd")
+)
+
+
+def _snapshot(request: Request) -> Iterator[sqlite3.Connection]:
+    with closing(connect(request.app.state.db, read_only=True)) as conn:
+        conn.execute("BEGIN")
+        yield conn
+
+
+Db = Annotated[sqlite3.Connection, Depends(_snapshot)]
+
+
+def _run_summary(run: WorkflowRun) -> dict:
+    return {"id": run.id, **asdict(run)}
+
+
+def _lookup_run(conn: sqlite3.Connection, run_id: int) -> WorkflowRun:
+    for run in workflow_runs(conn):
+        if run_id in run.run_ids:
+            return run
+    raise HTTPException(404, "Run not found.")
+
+
+def _burn(conn: sqlite3.Connection, run_id: int) -> RunBurn:
+    return analyze_run(conn, _lookup_run(conn, run_id))
+
+
+def _metric_tree(node: FlameNode, field: str) -> dict:
+    return {
+        "name": node.name,
+        "value": getattr(node, field),
+        "children": {
+            name: _metric_tree(child, field) for name, child in node.children.items()
+        },
+    }
+
+
+@router.get("/runs")
+def runs(conn: Db) -> list[dict]:
+    return [_run_summary(run) for run in workflow_runs(conn)]
+
+
+@router.get("/runs/{run_id}")
+def run_detail(run_id: int, conn: Db) -> dict:
+    catalog = load_pricing()
+    burn = analyze_run(conn, _lookup_run(conn, run_id), catalog)
+    metrics, stages = summarize(burn)
+    findings, culprits, waste_summary = _findings(burn)
+    return {
+        **_run_summary(burn.run),
+        "metrics": asdict(metrics),
+        "stages": {name: asdict(metrics) for name, metrics in stages.items()},
+        "flamegraph": asdict(burn.flamegraph),
+        "findings": findings,
+        "culprits": culprits,
+        "waste_summary": waste_summary,
+        "budget_breakdown": _budget_breakdown(burn, catalog),
+        "sessions": [
+            {
+                "id": session.id,
+                "is_sidechain": session.is_sidechain,
+                "stages": list(dict.fromkeys(turn["stage"] for turn in session.turns)),
+            }
+            for session in burn.sessions
+        ],
+    }
+
+
+def _bust_budget_tokens(turn) -> int:
+    if turn["cache_bust_confirmed"] != 1:
+        return 0
+    return min(
+        turn["cache_bust_wasted_tokens"] or 0,
+        turn["input_tokens"] - turn["cached_read_tokens"],
+    )
+
+
+def _budget_breakdown(burn: RunBurn, catalog: PricingCatalog) -> dict:
+    cached = uncached_non_bust = output = bust = 0
+    bust_cost = 0.0
+    for session in burn.sessions:
+        for turn in session.turns:
+            budget = _bust_budget_tokens(turn)
+            cached += turn["cached_read_tokens"]
+            uncached_non_bust += (
+                turn["input_tokens"] - turn["cached_read_tokens"] - budget
+            )
+            output += turn["output_tokens"]
+            bust += budget
+            if bust_cost is not None and turn["cache_bust_confirmed"] == 1:
+                cost = wasted_usd(turn["model"], turn_usage(turn), budget, catalog)
+                bust_cost = None if cost is None else bust_cost + cost
+    return {
+        "cached_tokens": cached,
+        "uncached_non_bust_tokens": uncached_non_bust,
+        "output_tokens": output,
+        "bust_budget_tokens": bust,
+        "bust_budget_cost_usd": bust_cost,
+    }
+
+
+@router.get("/runs/{run_id}/flamegraph")
+def flamegraph(
+    run_id: int, conn: Db, stage: str | None = None, metric: Metric = "quadratic_tokens"
+) -> dict:
+    burn = _burn(conn, run_id)
+    root = burn.flamegraph
+    if stage is not None:
+        root = root.children.get(stage)
+        if root is None:
+            raise HTTPException(404, "Stage not found.")
+    field = "quadratic_cost_usd" if metric == "cost_usd" else metric
+    return {"metric": metric, "root": _metric_tree(root, field)}
+
+
+@router.get("/sessions/{session_id}/timeline")
+def timeline(session_id: int, conn: Db) -> dict:
+    visible = conn.execute(
+        """
+        SELECT s.run_id FROM sessions AS s JOIN runs AS r ON r.id = s.run_id
+        WHERE s.id = ? AND (r.completed_at IS NOT NULL OR r.source = 'proxy')
+        """,
+        (session_id,),
+    ).fetchone()
+    if visible is None:
+        raise HTTPException(404, "Session not found.")
+    run = _lookup_run(conn, visible["run_id"])
+    turns = [turn for turn in _timeline(conn, run) if turn["session_id"] == session_id]
+    turns.sort(key=lambda turn: turn["turn_index"])
+    return {"session_id": session_id, "turns": turns}
+
+
+@router.get("/runs/{run_id}/timeline")
+def run_timeline(run_id: int, conn: Db) -> dict:
+    run = _lookup_run(conn, run_id)
+    return {"run_id": run.id, "turns": _timeline(conn, run)}
+
+
+def _timeline(conn: sqlite3.Connection, run: WorkflowRun) -> list[dict]:
+    catalog = load_pricing()
+    placeholders = ", ".join("?" for _ in run.run_ids)
+    rows = conn.execute(
+        f"""
+        SELECT {_TURN_SQL}, s.is_sidechain, {TURN_CONTEXT_SQL}
+        FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
+        JOIN runs AS r ON r.id = s.run_id
+        WHERE s.run_id IN ({placeholders})
+        ORDER BY CASE stage WHEN 'plan' THEN 0 WHEN 'dev' THEN 1 WHEN 'review' THEN 2
+                 ELSE 3 END, stage, s.id, t.turn_index
+        """,
+        (DEFAULT_STAGE, *run.run_ids),
+    )
+    return [
+        dict(_turn_payload(row, catalog), run_turn_number=number)
+        for number, row in enumerate(rows, start=1)
+    ]
+
+
+def _turn_payload(row: sqlite3.Row, catalog: PricingCatalog) -> dict:
+    payload = {
+        key: row[key] for key in (*_TURN_FIELDS, "is_sidechain", "stage", "latency_ms")
+    }
+    return dict(
+        payload,
+        uncached_tokens=row["input_tokens"]
+        - row["cached_read_tokens"]
+        - row["cache_write_tokens"],
+        bust_budget_tokens=_bust_budget_tokens(row),
+        cost_usd=resolve_turn_cost(row, catalog),
+        cache_bust_cost_usd=resolve_bust_cost(row, catalog),
+    )
+
+
+@router.get("/turns/{turn_id}/cache-diff")
+def cache_diff(turn_id: int, conn: Db) -> dict:
+    row = conn.execute(
+        f"""
+        SELECT {_TURN_SQL}, s.is_sidechain, {TURN_CONTEXT_SQL}, t.cache_bust_jsonpath,
+               t.cache_bust_diff
+        FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
+        JOIN runs AS r ON r.id = s.run_id
+        WHERE t.id = ? AND (r.completed_at IS NOT NULL OR r.source = 'proxy')
+        """,
+        (DEFAULT_STAGE, turn_id),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Turn not found.")
+    payload = _turn_payload(row, load_pricing())
+    path = row["cache_bust_jsonpath"]
+    if path and not path.startswith("$"):
+        path = ("$" if path.startswith("[") else "$.") + path
+    return dict(
+        payload, cache_bust_jsonpath=path, cache_bust_diff=row["cache_bust_diff"]
+    )
+
+
+@router.get("/runs/{run_id}/findings")
+def findings(run_id: int, conn: Db) -> dict:
+    payload, _, _ = _findings(_burn(conn, run_id))
+    return payload
+
+
+def _impact_payload(item: FindingImpact) -> dict:
+    return {
+        "saved_tokens": item.saved_tokens,
+        "saved_cost_usd": item.saved_cost_usd,
+        "stage": item.stage,
+        "stages": item.stages,
+        "turns": item.turns,
+        "preview": item.preview,
+        "category": item.category,
+    }
+
+
+def _findings(burn: RunBurn) -> tuple[dict, list[dict], dict]:
+    explosions = sorted(
+        tool_output_explosion(burn),
+        key=lambda finding: -finding.block.quadratic_tokens,
+    )
+    rereads = file_reread(burn)
+    loops = thrashing_loop(burn)
+    schemas = schema_tax(burn)
+    payload = {
+        "tool_output_explosion": [
+            {
+                "stage": item.block.stage,
+                "location": item.block.name,
+                "category": item.block.category,
+                "preview": item.block.preview,
+                "quadratic_tokens": item.block.quadratic_tokens,
+                "saved_tokens": item.saved_tokens,
+                "saved_cost_usd": item.saved_cost_usd,
+                "direct_tokens": item.direct_tokens,
+                "turns": item.turns,
+                "first_seen_turn": item.first_seen_turn,
+                "last_seen_turn": item.last_seen_turn,
+                "session_percent": item.session_percent,
+                "run_percent": item.run_percent,
+            }
+            for item in explosions
+        ],
+        "file_reread": [
+            {
+                "target_path": item.target_path,
+                "count": item.count,
+                "post_compaction": item.post_compaction,
+                "cross_subagent": item.cross_subagent,
+                **_impact_payload(item),
+            }
+            for item in rereads
+        ],
+        "thrashing_loop": [
+            {
+                "tool_name": item.tool_name,
+                "count": len(item.calls),
+                "repeated_args": item.repeated_args,
+                **_impact_payload(item),
+            }
+            for item in loops
+        ],
+        "schema_tax": [
+            {
+                "session_id": item.session_id,
+                "input_percent": item.input_percent,
+                "unused_tools": item.unused_tools,
+                **_impact_payload(item),
+            }
+            for item in schemas
+        ],
+    }
+    tags: dict[int, list[str]] = {}
+    savings: dict[int, tuple[int, float | None]] = {}
+
+    def full_savings(block: BlockBurn) -> None:
+        savings[id(block)] = (
+            block.quadratic_tokens,
+            block.quadratic_cost_usd if block.cost_known else None,
+        )
+
+    for item in explosions:
+        key = id(item.block)
+        tags[key] = ["tool_output_explosion"]
+        savings[key] = item.saved_tokens, item.saved_cost_usd
+    for name, items, block_field in (
+        ("file_reread", rereads, "reads"),
+        ("thrashing_loop", loops, "calls"),
+        ("schema_tax", schemas, "schemas"),
+    ):
+        for item in items:
+            for block in getattr(item, block_field):
+                tags.setdefault(id(block), []).append(name)
+            for block in item.saved_blocks:
+                full_savings(block)
+
+    blocks = sorted(
+        (block for session in burn.sessions for block in session.blocks),
+        key=lambda block: (
+            -block.quadratic_tokens,
+            block.stage,
+            block.category,
+            block.name,
+        ),
+    )
+    culprits = [
+        {
+            "stage": block.stage,
+            "category": block.category,
+            "name": block.name,
+            "direct_tokens": block.direct_tokens,
+            "turns_alive": block.turns_alive,
+            "quadratic_tokens": block.quadratic_tokens,
+            "quadratic_cost_usd": block.quadratic_cost_usd
+            if block.cost_known
+            else None,
+            "run_percent": block.run_percent,
+            "tags": tags.get(id(block), []),
+        }
+        for block in blocks
+    ]
+    contributions = [(tokens, cost) for tokens, cost in savings.values() if tokens]
+    waste_summary = {
+        "tokens": sum(tokens for tokens, _ in contributions),
+        "cost_usd": (
+            None
+            if any(cost is None for _, cost in contributions)
+            else sum((cost for _, cost in contributions), 0.0)
+        ),
+    }
+    return payload, culprits, waste_summary
+
+
+@router.get("/compare")
+def compare_workflows(
+    conn: Db,
+    a: Annotated[str, Query(min_length=1)],
+    b: Annotated[str, Query(min_length=1)],
+    flow: str | None = None,
+) -> dict:
+    try:
+        return compare(conn, a, b, flow, include_flamegraphs=True)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc

@@ -1,0 +1,11 @@
+{"type":"session_meta","payload":{"id":"codex-demo","model_provider":"openai"}}
+{"type":"turn_context","payload":{"turn_id":"t1","model":"demo-model"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call-1","name":"runner","input":"check"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call-1","output":[{"type":"input_text","text":"same output"}]}}
+{"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"resp_1","usage":{"in":22003,"cached":0,"out":160},"thread_tot":22163}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"last":{"in":22003,"cached":0,"out":160},"total":22163}}}
+{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"call-2","name":"runner","input":"check again"}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call-2","output":"same output"}}
+{"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"resp_2","usage":{"in":24761,"cached":22144,"out":54},"thread_tot":46978}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"last":{"in":24761,"cached":22144,"out":54},"total":46978}}}
+{"type":"compacted","payload":{"message":"Synthetic summary."}}

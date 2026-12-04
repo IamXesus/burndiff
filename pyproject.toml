@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "burndiff"
+version = "0.2.0"
+description = "Inspect model calls and token usage from local agent transcripts"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "anyio",
+    "fastapi",
+    "uvicorn",
+    "httpx",
+    "typer",
+    "rich",
+    "tiktoken",
+    "zstandard",
+    "ijson>=3.6.0",
+]
+
+[project.scripts]
+burndiff = "burndiff.cli:app"
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio", "ruff"]
+
+[tool.hatch.build]
+artifacts = ["/src/burndiff/web/static/**"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/burndiff"]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

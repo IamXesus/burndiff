@@ -1,0 +1,258 @@
+"""Read JSONL incrementally and persist model calls in bounded batches."""
+
+import hashlib
+import json
+import os
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import BinaryIO, cast
+
+from burndiff.analysis.cache_diff import PreviousCall, analyze_cache
+from burndiff.analysis.pricing import cost_usd, load_pricing
+from burndiff.ir.models import Block, Usage
+from burndiff.ir.repo import Repository
+from burndiff.ir.scrub import content_text, scrub
+from burndiff.ir.tokens import count_tokens
+
+
+class Format(StrEnum):
+    AUTO = "auto"
+    ANTIGRAVITY = "antigravity"
+    CLAUDE = "claude"
+    CODEX = "codex"
+
+
+@dataclass(frozen=True)
+class ImportResult:
+    run_id: int
+    source: Format
+    warnings: int
+    already_imported: bool = False
+    tags_updated: bool = False
+
+
+class ImportError(ValueError):
+    pass
+
+
+def obj(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def string(value: object) -> str | None:
+    if isinstance(value, str) and value:
+        return value.encode("utf-8", errors="replace").decode()
+    return None
+
+
+def number(value: object) -> int | None:
+    # Leave room for summing the three disjoint parts of a provider's input count.
+    if type(value) is int and 0 <= value <= (2**63 - 1) // 3:
+        return value
+    return None
+
+
+def estimated_usage(blocks: list[Block]) -> Usage:
+    input_tokens = 0
+    output_tokens = 0
+    for block in blocks:
+        if isinstance(block.content, str) and block.content:
+            count = count_tokens(block.content)
+            if block.role == "assistant":
+                output_tokens += count
+            else:
+                input_tokens += count
+    return Usage(input_tokens, output_tokens, source="estimated")
+
+
+def text_parts(value: object) -> object:
+    if isinstance(value, list) and all(
+        isinstance(obj(part).get("text"), str) for part in value
+    ):
+        return "\n".join(part["text"] for part in value)
+    return value
+
+
+def tool_details(name: object, args: object) -> tuple[str | None, str | None]:
+    tool_name = string(name)
+    if tool_name and tool_name.lower() in {"read", "read_file", "view_file"}:
+        fields = obj(args)
+        for key in ("Path", "file_path", "path", "AbsolutePath"):
+            path = string(fields.get(key))
+            if path:
+                return tool_name, path
+    return tool_name, None
+
+
+def parse_line(line: bytes) -> dict | None:
+    try:
+        record = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _signature(record: dict) -> Format | None:
+    from . import antigravity, claude_code, codex
+
+    for source, matches in (
+        (Format.ANTIGRAVITY, antigravity.matches),
+        (Format.CODEX, codex.matches),
+        (Format.CLAUDE, claude_code.matches),
+    ):
+        if matches(record):
+            return source
+    return None
+
+
+def _fingerprint(stream: BinaryIO, source: Format) -> tuple[Format, str, set[int]]:
+    from .codex import modern_total
+
+    digest = hashlib.sha256()
+    modern_totals = set()
+    for line in stream:
+        digest.update(line)
+        record = None
+        if source is Format.AUTO:
+            record = parse_line(line)
+            if record is not None:
+                source = _signature(record) or Format.AUTO
+        if source is Format.CODEX and b'"token_usage_record"' in line:
+            total = modern_total(record or parse_line(line) or {})
+            if total is not None:
+                modern_totals.add(total)
+    if source is Format.AUTO:
+        raise ImportError("Could not detect the transcript format. Specify --format.")
+    return source, digest.hexdigest(), modern_totals
+
+
+class JsonlRecords:
+    def __init__(self, stream: BinaryIO):
+        self.stream = stream
+        self.warnings = 0
+        self.bytes_read = 0
+
+    def __iter__(self) -> Iterator[dict]:
+        for line in self.stream:
+            self.bytes_read += len(line)
+            if line.isspace():
+                continue
+            record = parse_line(line)
+            if record is None:
+                self.warnings += 1
+            else:
+                yield record
+
+
+def import_file(
+    repo: Repository,
+    path: Path,
+    source: Format = Format.AUTO,
+    *,
+    prefer_full: bool = False,
+    tags: Mapping[str, str] | None = None,
+) -> ImportResult:
+    from . import antigravity, claude_code, codex
+
+    cleaned = {}
+    for name, value in (tags or {}).items():
+        if not value.strip():
+            raise ImportError(f"--{name} must not be empty.")
+        cleaned[name] = value.strip()
+    cleaned = cast(dict[str, str], scrub(cleaned))
+
+    if prefer_full and source in (Format.AUTO, Format.ANTIGRAVITY):
+        sibling = path.with_name("transcript_full.jsonl")
+        if path.name == "transcript.jsonl" and sibling.is_file():
+            path = sibling
+
+    readers = {
+        Format.ANTIGRAVITY: antigravity.read_turns,
+        Format.CLAUDE: claude_code.read_turns,
+    }
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        source, digest, modern_totals = _fingerprint(stream, source)
+        _check_unchanged(stream, before)
+        run = repo.upsert_run(source.value, digest, cleaned.get("run") or path.name)
+        if run["completed_at"] is not None:
+            updated = _update_tags(repo, run["id"], cleaned) if cleaned else False
+            return ImportResult(
+                run["id"],
+                source,
+                run["warning_count"],
+                already_imported=True,
+                tags_updated=updated,
+            )
+
+        catalog = load_pricing()
+        stream.seek(0)
+        records = JsonlRecords(stream)
+        batch = []
+        batch_start = 0
+        turns = (
+            codex.read_turns(records, modern_totals)
+            if source is Format.CODEX
+            else readers[source](records)
+        )
+        previous_calls = {}
+        for turn in turns:
+            assert turn.usage is not None
+            turn.cost_usd = cost_usd(
+                turn.model,
+                turn.usage,
+                (turn.meta or {}).get("cache_write_1h_tokens", 0),
+                catalog,
+            )
+            key = (turn.session.source_session_id, turn.session.is_sidechain)
+            if previous := previous_calls.get(key):
+                analyze_cache(turn, previous, catalog=catalog)
+            previous_calls[key] = PreviousCall(
+                turn.usage, turn.timestamp, is_compaction=turn.is_compaction
+            )
+            batch.append(turn)
+            if len(batch) >= 16 or records.bytes_read - batch_start >= 4 * 1024 * 1024:
+                _check_unchanged(stream, before)
+                repo.write_turns(run["id"], batch)
+                batch.clear()
+                batch_start = records.bytes_read
+        _check_unchanged(stream, before)
+        if batch:
+            repo.write_turns(run["id"], batch)
+        if cleaned:
+            _update_tags(repo, run["id"], cleaned)
+        repo.complete_run(run["id"], records.warnings)
+        return ImportResult(run["id"], source, records.warnings)
+
+
+def _update_tags(repo: Repository, run_id: int, tags: dict[str, str]) -> bool:
+    with repo.conn:
+        patched = content_text({"tags": tags})
+        label = tags.get("run")
+        return (
+            repo.conn.execute(
+                """
+            UPDATE runs
+            SET meta_json = json_patch(COALESCE(meta_json, '{}'), ?),
+                label = COALESCE(?, label)
+            WHERE id = ? AND (
+                meta_json IS NOT json_patch(COALESCE(meta_json, '{}'), ?)
+                OR label IS NOT COALESCE(?, label)
+            )
+            """,
+                (patched, label, run_id, patched, label),
+            ).rowcount
+            != 0
+        )
+
+
+def _check_unchanged(stream: BinaryIO, before: os.stat_result) -> None:
+    after = os.fstat(stream.fileno())
+    if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+        before.st_size,
+        before.st_mtime_ns,
+        before.st_ctime_ns,
+    ):
+        raise ImportError("Transcript changed during import. Retry with a stable file.")
