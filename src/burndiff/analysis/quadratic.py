@@ -27,6 +27,7 @@ TOOL_OUTPUTS = {"tool_result", "file_read"}
 DEFAULT_STAGE = "default"
 TURN_IDENTITY_SQL = """
     r.source, t.source_turn_id,
+    json_extract(r.meta_json, '$.live') AS live_source,
     json_extract(t.meta_json, '$.provider_response_id') AS provider_response_id,
     json_extract(t.meta_json, '$.turn_id') AS legacy_context_id
 """
@@ -118,7 +119,11 @@ def dedupe_run_turns(rows) -> list[sqlite3.Row]:
     for row in turns:
         if row["source"] == "codex":
             response_id = identity(row["provider_response_id"])
-            if not response_id and row["source_turn_id"] != row["legacy_context_id"]:
+            if (
+                not response_id
+                and not row["live_source"]
+                and row["source_turn_id"] != row["legacy_context_id"]
+            ):
                 # Older imports used the provider ID when it was present.
                 response_id = identity(row["source_turn_id"])
             if response_id and captured[response_id]:

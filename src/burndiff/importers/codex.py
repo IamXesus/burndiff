@@ -1,11 +1,12 @@
 """Import Codex rollouts, counting one turn per response rather than per task."""
 
 from collections.abc import Iterable, Iterator
+from dataclasses import replace
 
 from burndiff.analysis.prompt import Calls, call_blocks, response_context, result_blocks
 from burndiff.ir.models import Block, Session, Turn, Usage
 
-from .base import content_blocks, number, obj, string
+from .base import JsonlRecords, content_blocks, number, obj, parse_line, string
 
 
 def matches(record: dict) -> bool:
@@ -74,6 +75,32 @@ def modern_total(record: dict) -> int | None:
     return None
 
 
+def watch_snapshot_end(
+    records: JsonlRecords, modern_totals: set[int], *, follow: bool
+) -> int:
+    pending_legacy = None
+    for line in records.lines():
+        if b'"token_usage_record"' not in line and not (
+            follow and (b'"token_count"' in line or b'"task_complete"' in line)
+        ):
+            continue
+        kind, data = _entry(parse_line(line) or {})
+        if kind == "token_usage_record" and _usage(data.get("usage")) is not None:
+            if (total := _total(_thread_usage(data))) is not None:
+                modern_totals.add(total)
+            pending_legacy = None
+        elif follow and kind == "event_msg":
+            if data.get("type") == "token_count":
+                info = obj(data.get("info")) or data
+                total = _total(info.get("total_token_usage", info.get("total")))
+                if total is not None and total not in modern_totals:
+                    pending_legacy = records.bytes_read - len(line)
+            elif data.get("type") == "task_complete":
+                pending_legacy = None
+    # The last legacy counter may be a mirror of the next provider record.
+    return records.bytes_read if pending_legacy is None else pending_legacy
+
+
 def _delta(total: Usage, previous: Usage) -> Usage | None:
     if (
         total.input_tokens < previous.input_tokens
@@ -135,7 +162,9 @@ def _item(
     return []
 
 
-def read_turns(records: Iterable[dict], modern_totals: set[int]) -> Iterator[Turn]:
+def read_turns(
+    records: Iterable[dict | None], modern_totals: set[int]
+) -> Iterator[Turn | None]:
     session = Session()
     model = None
     provider = "openai"
@@ -151,6 +180,12 @@ def read_turns(records: Iterable[dict], modern_totals: set[int]) -> Iterator[Tur
     compacted = False
 
     for record in records:
+        if record is None:
+            if current is not None:
+                # Blocks between usage records belong to the next response.
+                yield replace(current, blocks=list(current.blocks))
+            yield None
+            continue
         kind, data = _entry(record)
         timestamp = string(record.get("timestamp"))
         if kind == "session_meta":

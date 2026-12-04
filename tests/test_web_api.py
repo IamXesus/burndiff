@@ -201,6 +201,7 @@ async def test_web_readers_see_committed_proxy_writes_only(tmp_path, monkeypatch
         with closing(connect(db)) as writer:
             assert (await client.get("/api/runs")).json() == []
             assert (await client.get("/api/runs/99")).status_code == 404
+            assert (await client.post("/api/ingest")).status_code == 404
             assert "bundle is missing" in (await client.get("/")).text
             assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             writer.execute("BEGIN IMMEDIATE")
@@ -215,8 +216,8 @@ def test_cli_default_ui_headless_demo_and_explicit_bind(tmp_path, monkeypatch):
     db = tmp_path / "synthetic.db"
     calls = []
 
-    def serve(path, host, port, *, open_browser):
-        calls.append((path, host, port, open_browser))
+    def serve(path, host, port, *, open_browser, ingest_token):
+        calls.append((path, host, port, open_browser, ingest_token))
 
     monkeypatch.setattr(web, "serve", serve)
     runner = CliRunner()
@@ -226,10 +227,25 @@ def test_cli_default_ui_headless_demo_and_explicit_bind(tmp_path, monkeypatch):
     assert calls == []
     result = runner.invoke(app, ["demo"], env=env)
     assert result.exit_code == 0, result.output
-    assert calls == [(db, "127.0.0.1", 8788, True)]
+    assert calls == [(db, "127.0.0.1", 8788, True, None)]
     result = runner.invoke(app, ["ui", "--no-open", "--port", "9876", "--db", str(db)])
     assert result.exit_code == 0, result.output
-    assert calls[-1] == (db, "127.0.0.1", 9876, False)
+    assert calls[-1] == (db, "127.0.0.1", 9876, False, None)
+    for args, env in (
+        (["--ingest-token", "explicit"], {"BURNDIFF_INGEST_TOKEN": "from-env"}),
+        ([], {"BURNDIFF_INGEST_TOKEN": "from-env"}),
+    ):
+        result = runner.invoke(
+            app, ["ui", "--no-open", "--db", str(db), *args], env=env
+        )
+        assert result.exit_code == 0, result.output
+        assert calls[-1] == (
+            db,
+            "127.0.0.1",
+            8788,
+            False,
+            args[-1] if args else "from-env",
+        )
 
 
 @pytest.mark.asyncio

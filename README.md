@@ -83,6 +83,53 @@ results, compaction boundaries, and sidechain sessions. The supported subset was
 checked against the Claude Agent SDK documentation and tested with a synthetic
 fixture. [Sessions](https://code.claude.com/docs/en/agent-sdk/sessions) · [Token usage](https://code.claude.com/docs/en/agent-sdk/cost-tracking)
 
+## Watch active transcripts
+
+```sh
+burndiff watch --once --path /path/to/transcripts --db ~/.burndiff/burndiff.db
+burndiff watch --source antigravity --interval 2
+```
+
+By default, `watch` discovers Antigravity logs under
+`~/.gemini/antigravity-cli/brain`, Codex rollouts under `~/.codex/sessions`,
+and Claude Code sessions under `~/.claude/projects`. Repeat `--path` to watch
+specific files or directories. A newline completes a JSONL record. The
+watcher prefers full Antigravity blocks when both sibling files are
+available and follows new turns and tool results from either file.
+Committed turns appear immediately in the UI and CLI.
+
+The watcher saves acknowledged positions per destination in
+`~/.burndiff/watch-state.json`. Use `--state` to give independent watcher
+processes separate cursor files. Restarting with the same cursor resumes
+delivery. Retrying a committed batch keeps the same turn IDs and can add
+blocks that arrived late. Use `import` for a separate, completed snapshot.
+In continuous mode, a trailing Codex legacy counter waits for the next usage
+record or task completion so a late provider record can supersede its mirror.
+
+To send batches over a private LAN, set `BURNDIFF_INGEST_TOKEN` to the same
+secret on the UI host and the watcher host before starting the processes.
+
+```sh
+# On the receiver
+burndiff ui --host 0.0.0.0 --no-open
+# On the machine with the transcripts
+burndiff watch --target http://burndiff.lan:8788
+```
+
+`ui --ingest-token` and `watch --token` also accept the token explicitly. With
+the token configured, `POST /api/ingest` accepts bearer-authenticated JSON
+batches of up to 8 MiB and acknowledges them after the SQLite commit. Use a
+local database for individual turns larger than the HTTP limit. The watcher
+connects directly to the ingest host, bypasses environment proxies, and
+retries transient failures. The ingest route is absent by default.
+
+A batch identifies a transcript with `source` and `source_key`, carries
+`label` and `run_meta`, and includes one `session` and its ordered `turns`.
+Keep each `turn_index` stable across retries and include each block's
+`token_count` when known. The response includes `run_id`, `accepted_turns`,
+`max_turn_index`, and `last_turn_blocks`. The accepted count includes newly
+inserted turns and turns whose block lists grew.
+
 ## Capture model calls
 
 ```sh

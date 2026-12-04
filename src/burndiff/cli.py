@@ -5,10 +5,12 @@ import sqlite3
 from contextlib import closing
 from dataclasses import asdict
 from itertools import groupby
+from math import isfinite
 from pathlib import Path, PurePosixPath
 from typing import Annotated
 
 import typer
+from click.core import ParameterSource
 from rich import box
 from rich.console import Console
 from rich.table import Column, Table
@@ -34,6 +36,7 @@ app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 console = Console()
 error_console = Console(stderr=True)
 DEFAULT_DB = Path("~/.burndiff/burndiff.db")
+DEFAULT_WATCH_STATE = Path("~/.burndiff/watch-state.json")
 DatabaseOption = Annotated[
     Path | None,
     typer.Option("--db", help="Path to the local SQLite database."),
@@ -127,6 +130,109 @@ def import_command(
         console.print("Updated run tags.")
     if result.warnings:
         error_console.print(Text(f"Skipped {result.warnings} malformed JSONL line(s)."))
+
+
+@app.command()
+def watch(
+    ctx: typer.Context,
+    path: Annotated[
+        list[Path] | None,
+        typer.Option(help="JSONL file or directory. Repeat for more paths."),
+    ] = None,
+    source: Annotated[Format, typer.Option()] = Format.AUTO,
+    state: Annotated[Path, typer.Option()] = DEFAULT_WATCH_STATE,
+    interval: Annotated[float, typer.Option(help="Seconds between scans.")] = 2,
+    once: Annotated[bool, typer.Option(help="Scan once and exit.")] = False,
+    db: DatabaseOption = None,
+    target: Annotated[str | None, typer.Option(help="Remote ingest URL.")] = None,
+    token: Annotated[
+        str | None, typer.Option(envvar="BURNDIFF_INGEST_TOKEN", show_default=False)
+    ] = None,
+) -> None:
+    """Follow local agent transcripts and synchronize committed turns."""
+    import httpx
+
+    from .importers.watch import (
+        Watcher,
+        WatchError,
+        send_remote,
+        target_url,
+        watch_loop,
+    )
+
+    def report_error(exc: Exception) -> None:
+        message = (
+            str(exc)
+            if isinstance(exc, WatchError)
+            else "Could not read or write watch data."
+        )
+        error_console.print(Text(message))
+
+    if not isfinite(interval) or interval <= 0:
+        _fail("--interval must be a positive number.")
+    global_db = (
+        ctx.find_root().get_parameter_source("db") == ParameterSource.COMMANDLINE
+    )
+    if target is not None and (db is not None or global_db or not token):
+        _fail("--target requires --token or BURNDIFF_INGEST_TOKEN and excludes --db.")
+    if (
+        target is None
+        and ctx.get_parameter_source("token") == ParameterSource.COMMANDLINE
+    ):
+        _fail("--token requires --target.")
+
+    try:
+        if target is not None:
+            url = target_url(target)
+            if not all("!" <= char <= "~" for char in token):
+                raise WatchError("Use a printable ASCII ingest token without spaces.")
+            with httpx.Client(
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                trust_env=False,
+                timeout=15,
+            ) as client:
+                updated = watch_loop(
+                    Watcher(
+                        state, str(url), lambda batch: send_remote(client, url, batch),
+                        follow=not once,
+                    ),
+                    path or [],
+                    source,
+                    interval,
+                    once,
+                    report_error,
+                )
+        else:
+            database = (db or ctx.obj).expanduser().resolve()
+            if state.expanduser().resolve() == database:
+                raise WatchError(
+                    "Watch state and SQLite database paths must be different."
+                )
+            with closing(connect(database)) as conn:
+                stat = database.stat()
+                repo = Repository(conn)
+                updated = watch_loop(
+                    Watcher(
+                        state,
+                        f"{database}:{stat.st_dev}:{stat.st_ino}",
+                        repo.upsert_watch_batch,
+                        follow=not once,
+                    ),
+                    path or [],
+                    source,
+                    interval,
+                    once,
+                    report_error,
+                )
+    except (OSError, sqlite3.Error, WatchError) as exc:
+        report_error(exc)
+        raise typer.Exit(1) from None
+    except KeyboardInterrupt:
+        return
+    console.print(f"Updated {updated} transcript(s).")
 
 
 @app.command()
@@ -560,11 +666,16 @@ def ui(
     port: UIPortOption = 8788,
     db: DatabaseOption = None,
     no_open: NoOpenOption = False,
+    ingest_token: Annotated[
+        str | None, typer.Option(envvar="BURNDIFF_INGEST_TOKEN", show_default=False)
+    ] = None,
 ) -> None:
-    """Serve the local read-only profiler and comparison UI."""
+    """Serve the local profiler and comparison UI with optional batch ingest."""
     from .web.app import serve
 
-    serve(db or ctx.obj, host, port, open_browser=not no_open)
+    serve(
+        db or ctx.obj, host, port, open_browser=not no_open, ingest_token=ingest_token
+    )
 
 
 @app.command()

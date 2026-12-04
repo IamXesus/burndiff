@@ -3,7 +3,7 @@
 import hashlib
 import json
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -11,8 +11,8 @@ from typing import BinaryIO, cast
 
 from burndiff.analysis.cache_diff import PreviousCall, analyze_cache
 from burndiff.analysis.pricing import cost_usd, load_pricing
-from burndiff.ir.classify import extract_kandev_meta
-from burndiff.ir.models import Block, Usage
+from burndiff.ir.classify import detect_stage, extract_kandev_meta
+from burndiff.ir.models import Block, Turn, Usage
 from burndiff.ir.repo import Repository
 from burndiff.ir.scrub import content_text, scrub
 from burndiff.ir.tokens import (
@@ -199,6 +199,8 @@ def _fingerprint(stream: BinaryIO, source: Format) -> tuple[Format, str, set[int
     modern_totals = set()
     for line in stream:
         digest.update(line)
+        if not line.endswith(b"\n"):
+            break
         record = None
         if source is Format.AUTO:
             record = parse_line(line)
@@ -214,14 +216,23 @@ def _fingerprint(stream: BinaryIO, source: Format) -> tuple[Format, str, set[int
 
 
 class JsonlRecords:
-    def __init__(self, stream: BinaryIO):
+    def __init__(self, stream: BinaryIO, *, stop_at: int | None = None):
         self.stream = stream
+        self.stop_at = stop_at
         self.warnings = 0
-        self.bytes_read = 0
+        self.bytes_read = stream.tell()
+
+    def lines(self) -> Iterator[bytes]:
+        while self.stop_at is None or self.bytes_read < self.stop_at:
+            remaining = -1 if self.stop_at is None else self.stop_at - self.bytes_read
+            line = self.stream.readline(remaining)
+            if not line.endswith(b"\n"):
+                return
+            self.bytes_read += len(line)
+            yield line
 
     def __iter__(self) -> Iterator[dict]:
-        for line in self.stream:
-            self.bytes_read += len(line)
+        for line in self.lines():
             if line.isspace():
                 continue
             record = parse_line(line)
@@ -229,6 +240,59 @@ class JsonlRecords:
                 self.warnings += 1
             else:
                 yield record
+
+
+def read_turns(
+    records: Iterable[dict | None], source: Format, path: Path, modern_totals: set[int]
+) -> Iterator[Turn | None]:
+    from . import antigravity, claude_code, codex
+
+    if source is Format.ANTIGRAVITY:
+        return antigravity.read_turns(records, antigravity.conversation_id(path))
+    if source is Format.CODEX:
+        return codex.read_turns(records, modern_totals)
+    return claude_code.read_turns(records)
+
+
+def transcript_tags(turn: Turn, tags: dict, label_priority: int) -> int:
+    messages = [
+        block.content
+        for block in turn.blocks
+        if block.role == "user" and isinstance(block.content, str)
+    ]
+    calls = (
+        {
+            "name": name.replace("mcp_kandev_", "mcp__kandev__", 1)
+            if name.startswith("mcp_kandev_")
+            else name,
+            "arguments": block.args,
+        }
+        for block in turn.blocks
+        if block.kind == "tool_call" and (name := block.tool_name)
+    )
+    meta = extract_kandev_meta(
+        "\n\x00\n".join(messages), calls, task_id=tags.get("kandev_task_id")
+    )
+    for key in ("kandev_task_id", "kandev_session_id"):
+        if value := meta.get(key):
+            tags.setdefault(key, value)
+    if stage := detect_stage(messages):
+        tags["stage"] = stage
+    if (
+        priority := meta.get("label_priority", 0)
+    ) >= label_priority and "label" in meta:
+        tags["task_title"] = meta["label"]
+        label_priority = priority
+    if tags:
+        turn.meta = {**(turn.meta or {}), "tags": dict(tags)}
+    return label_priority
+
+
+def transcript_run_meta(tags: dict) -> dict:
+    meta = {"tags": dict(tags)} if tags else {}
+    if task_id := tags.get("kandev_task_id"):
+        meta.update(kandev_task_id=task_id, run_kind="kandev")
+    return meta
 
 
 def import_file(
@@ -239,8 +303,6 @@ def import_file(
     prefer_full: bool = False,
     tags: Mapping[str, str] | None = None,
 ) -> ImportResult:
-    from . import antigravity, claude_code, codex
-
     cleaned = {}
     for name, value in (tags or {}).items():
         if not value.strip():
@@ -253,10 +315,6 @@ def import_file(
         if path.name == "transcript.jsonl" and sibling.is_file():
             path = sibling
 
-    readers = {
-        Format.ANTIGRAVITY: antigravity.read_turns,
-        Format.CLAUDE: claude_code.read_turns,
-    }
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
         source, digest, modern_totals = _fingerprint(stream, source)
@@ -277,22 +335,14 @@ def import_file(
         records = JsonlRecords(stream)
         batch = []
         batch_start = 0
-        turns = (
-            codex.read_turns(records, modern_totals)
-            if source is Format.CODEX
-            else readers[source](records)
-        )
         previous_calls = {}
-        kandev = {}
-        for turn in turns:
-            assert turn.usage is not None
-            if not kandev.get("kandev_task_id"):
-                user_text = "\n\x00\n".join(
-                    block.content
-                    for block in turn.blocks
-                    if block.role == "user" and isinstance(block.content, str)
-                )
-                kandev = extract_kandev_meta(user_text, ())
+        tags = {}
+        label_priority = 0
+        for turn in read_turns(records, source, path, modern_totals):
+            assert turn is not None and turn.usage is not None
+            label_priority = transcript_tags(turn, tags, label_priority)
+            if "stage" in cleaned and tags:
+                turn.meta["tags"]["stage"] = cleaned["stage"]
             turn.cost_usd = cost_usd(
                 turn.model,
                 turn.usage,
@@ -314,19 +364,17 @@ def import_file(
         _check_unchanged(stream, before)
         if batch:
             repo.write_turns(run["id"], batch)
-        if task_id := kandev.get("kandev_task_id"):
+        if tags:
             with repo.conn:
                 repo.conn.execute(
                     "UPDATE runs SET meta_json = json_patch(COALESCE(meta_json, '{}'), ?) WHERE id = ?",
                     (
-                        content_text({"kandev_task_id": task_id, "run_kind": "kandev"}),
+                        content_text(scrub(transcript_run_meta(tags))),
                         run["id"],
                     ),
                 )
-                if not cleaned.get("run") and kandev.get("label"):
-                    repo.upgrade_run_label(
-                        run["id"], kandev["label"], kandev["label_priority"]
-                    )
+                if not cleaned.get("run") and (title := tags.get("task_title")):
+                    repo.upgrade_run_label(run["id"], title, label_priority)
         if cleaned:
             _update_tags(repo, run["id"], cleaned)
         repo.complete_run(run["id"], records.warnings)
@@ -337,7 +385,7 @@ def _update_tags(repo: Repository, run_id: int, tags: dict[str, str]) -> bool:
     with repo.conn:
         patched = content_text({"tags": tags})
         label = tags.get("run")
-        return (
+        changed = (
             repo.conn.execute(
                 """
             UPDATE runs
@@ -352,6 +400,18 @@ def _update_tags(repo: Repository, run_id: int, tags: dict[str, str]) -> bool:
             ).rowcount
             != 0
         )
+        if stage := tags.get("stage"):
+            # Explicit retagging also overrides stages detected in transcript messages.
+            changed |= bool(repo.conn.execute(
+                """
+                UPDATE turns SET meta_json = json_set(meta_json, '$.tags.stage', ?)
+                WHERE session_id IN (SELECT id FROM sessions WHERE run_id = ?)
+                  AND json_extract(meta_json, '$.tags.stage') IS NOT NULL
+                  AND json_extract(meta_json, '$.tags.stage') IS NOT ?
+                """,
+                (stage, run_id, stage),
+            ).rowcount)
+        return changed
 
 
 def _check_unchanged(stream: BinaryIO, before: os.stat_result) -> None:

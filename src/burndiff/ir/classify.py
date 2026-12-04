@@ -135,13 +135,15 @@ def _related_titles(output: object, task_id: str) -> Iterable[str]:
                 yield from _related_titles(value, task_id)
 
 
-def extract_kandev_meta(text: str, tool_calls: Iterable[dict]) -> dict:
+def extract_kandev_meta(
+    text: str, tool_calls: Iterable[dict], *, task_id: str | None = None
+) -> dict:
     task = _TASK.search(text)
     session = _SESSION.search(text)
     meta = {}
     if session:
         meta["kandev_session_id"] = session[1]
-    task_id = task[1] if task else None
+    task_id = task[1] if task else task_id
     if task_id:
         meta["kandev_task_id"] = task_id
         for message in text.split("\x00"):
