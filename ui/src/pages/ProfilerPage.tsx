@@ -1,112 +1,324 @@
-import { useRef, useState } from "react";
-import { type FlameMetric, type Run, type RunDetail, type Turn, useResource } from "../api";
-import { CacheDiffModal } from "../components/CacheDiffModal";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type RunDetail,
+  type RunTimelineResponse,
+  type TimelineTurn,
+  useResource,
+} from "../api";
+import { CulpritsList } from "../components/CulpritsList";
 import { FindingsList } from "../components/FindingsList";
-import { Flamegraph, MetricSelect } from "../components/Flamegraph";
-import { StageBar } from "../components/StageBar";
+import { Flamegraph } from "../components/Flamegraph";
+import { HeroBudgetBar } from "../components/HeroBudgetBar";
+import { StagePipeline } from "../components/StagePipeline";
 import { TimelineChart } from "../components/TimelineChart";
-import { number, runLabel, usd } from "../format";
+import { VizTooltip, useTooltip } from "../components/Tooltip";
+import { TurnDrawer } from "../components/TurnDrawer";
+import {
+  extractFlameStages,
+  fmtPct,
+  fmtTok,
+  fmtUsd,
+  orderedStages,
+} from "../format";
+import {
+  COPY,
+  type Lang,
+  formatBustsCount,
+  formatStagesCount,
+  stageLabel,
+} from "../i18n";
 
-export function ProfilerPage({ runs }: { runs: Run[] }) {
-  const [id, setId] = useState(() =>
-    (runs.find((run) => run.source === "demo" && run.version === "v1") ?? runs[runs.length - 1]).id,
-  );
-  const run = useResource<RunDetail>(`/api/runs/${id}`);
-
-  return (
-    <>
-      <div className="page-heading">
-        <h1>Profiler</h1>
-        <label className="field">
-          <span>Run</span>
-          <select value={id} onChange={(event) => setId(Number(event.target.value))}>
-            {runs.map((run) => <option key={run.id} value={run.id}>{runLabel(run)}</option>)}
-          </select>
-        </label>
-      </div>
-      {run.status === "loading" && <progress aria-label="Loading run" />}
-      {run.status === "error" && <p role="alert">Could not load run. {run.message}</p>}
-      {run.status === "ready" && <Profile key={id} run={run.data} />}
-    </>
-  );
+interface Props {
+  runId: number;
+  lang: Lang;
 }
 
-function Profile({ run }: { run: RunDetail }) {
-  const [stage, setStage] = useState<string | null>(null);
-  const [metric, setMetric] = useState<FlameMetric>("quadratic_tokens");
-  const [sessionId, setSessionId] = useState<number>();
-  const [bust, setBust] = useState<Turn | null>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
+export function ProfilerPage({ runId, lang }: Props) {
+  const t = COPY[lang];
+  const [activeStage, setActiveStage] = useState("all");
+  const [burnView, setBurnView] = useState<"culprits" | "flame">("culprits");
+  const [selectedTurn, setSelectedTurn] = useState<TimelineTurn | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const { tooltip, handlers: tooltipHandlers } = useTooltip();
 
-  const sessions = run.sessions.filter((session) => stage === null || session.stages.includes(stage));
-  const activeSession = sessions.find((session) => session.id === sessionId) ?? sessions[0];
-  const timeline = useResource<{ turns: Turn[] }>(
-    activeSession ? `/api/sessions/${activeSession.id}/timeline` : null,
+  const detailRes = useResource<RunDetail>(`/api/runs/${runId}`);
+  const timelineRes = useResource<RunTimelineResponse>(`/api/runs/${runId}/timeline`);
+
+  useEffect(() => {
+    setActiveStage("all");
+    setSelectedTurn(null);
+  }, [runId]);
+
+  const handleSelectTurn = useCallback(
+    (turn: TimelineTurn, triggerEl: HTMLElement | null) => {
+      triggerRef.current = triggerEl;
+      setSelectedTurn(turn);
+    },
+    [],
   );
-  const summary = stage === null ? run.metrics : run.stages[stage];
-  const graph = stage === null ? run.flamegraph : run.flamegraph.children[stage];
-  const busts = summary.cache_busts_count;
-  const stats = [
-    { label: "Total tokens", value: number(summary.total_tokens) },
-    { label: "Total cost", value: usd(summary.cost_usd) },
-    { label: "Cache hit rate", value: `${number(summary.cache_hit_percent)}%` },
-    { label: "Cache busts", value: number(busts), danger: busts !== null && busts > 0 },
-  ];
+
+  const handleCloseDrawer = useCallback(() => {
+    setSelectedTurn(null);
+    const prev = triggerRef.current;
+    triggerRef.current = null;
+    if (prev && prev.isConnected) {
+      prev.focus();
+    }
+  }, []);
+
+  const flameStages = useMemo(() => {
+    if (detailRes.status !== "ready") return [];
+    return extractFlameStages(detailRes.data.flamegraph);
+  }, [detailRes]);
+
+  if (detailRes.status === "loading") {
+    return <progress className="loading-bar" aria-label={t.loadingRun} />;
+  }
+
+  if (detailRes.status === "error") {
+    return (
+      <p className="alert-banner" role="alert">
+        {t.errorRun} {detailRes.message}
+      </p>
+    );
+  }
+
+  const run = detailRes.data;
+  const { metrics, budget_breakdown, waste_summary, culprits, findings } = run;
+  const stageCount = orderedStages(Object.keys(run.stages)).length;
+  const isClean = waste_summary.tokens === 0 && metrics.cache_busts_count === 0;
+
+  const wastePct =
+    waste_summary.cost_usd !== null &&
+    metrics.cost_usd !== null &&
+    metrics.cost_usd > 0
+      ? (waste_summary.cost_usd / metrics.cost_usd) * 100
+      : metrics.total_tokens > 0
+        ? (waste_summary.tokens / metrics.total_tokens) * 100
+        : 0;
+
+  const topCulprit = culprits[0] ?? null;
+
+  const filteredFlameStages =
+    activeStage === "all"
+      ? flameStages
+      : flameStages.filter((s) => s.key === activeStage);
+  const flameRunTotal = run.flamegraph.quadratic_tokens;
+  const flameScaleTotal =
+    activeStage === "all"
+      ? flameRunTotal
+      : filteredFlameStages.reduce((acc, s) => acc + s.tokens, 0);
+
+  const heroTitle = `${t.heroTitle} — #${run.id} · ${run.version ?? run.label}`;
 
   return (
     <>
-      <dl className="kpis">
-        {stats.map((stat) => (
-          <div className="kpi" key={stat.label} data-danger={stat.danger || undefined}>
-            <dt>{stat.label}</dt>
-            <dd>{stat.value}</dd>
-          </div>
-        ))}
-      </dl>
-      <StageBar stages={Object.keys(run.stages)} active={stage} onChange={setStage} />
-      <section className="panel graph-panel">
-        <div className="section-heading">
-          <h2>Quadratic Burn Flamegraph</h2>
-          <MetricSelect metric={metric} onChange={setMetric} />
-        </div>
-        <Flamegraph key={stage} root={graph} metric={metric} stage={stage ?? undefined} />
-      </section>
-      <div className="profiler-columns">
-        <section className="panel">
-          <div className="section-heading">
-            <h2>Context Growth &amp; Cache-Bust Timeline</h2>
-            {activeSession && (
-              <label className="field inline-field">
-                <span>Session</span>
-                <select value={activeSession.id} onChange={(event) => setSessionId(Number(event.target.value))}>
-                  {sessions.map((session) => (
-                    <option key={session.id} value={session.id}>
-                      #{session.id}{session.is_sidechain ? " · sidechain" : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-          </div>
-          {!activeSession ? <p className="muted">No sessions captured yet.</p> : null}
-          {activeSession && timeline.status === "loading" && <progress aria-label="Loading timeline" />}
-          {timeline.status === "error" && <p role="alert">Could not load timeline. {timeline.message}</p>}
-          {timeline.status === "ready" && (
-            <TimelineChart
-              turns={timeline.data.turns.filter((turn) => stage === null || turn.stage === stage)}
-              onBust={(turn) => {
-                setBust(turn);
-                dialog.current?.showModal();
-              }}
-            />
-          )}
-        </section>
-        <section className="panel">
-          <h2>Top Waste Findings</h2>
-          <FindingsList findings={run.findings} stage={stage} sessions={sessions} />
-        </section>
+      <div className={`tldr${isClean ? " good" : ""}`} data-status={isClean ? "clean" : "waste"}>
+        {isClean ? (
+          lang === "ru" ? (
+            <>
+              За <b>{metrics.turns} ходов</b> прогон потратил{" "}
+              <b className="tabular">{fmtUsd(metrics.cost_usd)}</b> (
+              {fmtTok(metrics.total_tokens)} {t.tokUnit}). Потерь от антипаттернов и слётов кэша
+              не зафиксировано · попадания в кэш{" "}
+              <b className="tabular">{fmtPct(metrics.cache_hit_percent)}</b>.
+            </>
+          ) : (
+            <>
+              Across <b>{metrics.turns} turns</b>, this run spent{" "}
+              <b className="tabular">{fmtUsd(metrics.cost_usd)}</b> (
+              {fmtTok(metrics.total_tokens)} {t.tokUnit}). No waste findings or confirmed cache
+              busts detected · cache hit rate{" "}
+              <b className="tabular">{fmtPct(metrics.cache_hit_percent)}</b>.
+            </>
+          )
+        ) : lang === "ru" ? (
+          <>
+            За <b>{metrics.turns} ходов</b> прогон потратил{" "}
+            <b className="tabular">{fmtUsd(metrics.cost_usd)}</b> (
+            {fmtTok(metrics.total_tokens)} {t.tokUnit}).
+            {waste_summary.tokens > 0 ? (
+              <>
+                {" "}
+                Около <b className="tabular">{wastePct.toFixed(0)}%</b> (
+                {fmtUsd(waste_summary.cost_usd)}, {fmtTok(waste_summary.tokens)} {t.tokUnit})
+                сгорело впустую.
+              </>
+            ) : null}
+            {metrics.cache_busts_count > 0 ? (
+              <>
+                {" "}
+                Зафиксировано <b>{formatBustsCount(metrics.cache_busts_count, lang)}</b>.
+              </>
+            ) : null}
+            {topCulprit ? (
+              <>
+                {" "}
+                Крупнейший потребитель: <code>{topCulprit.name}</code> (
+                {fmtTok(topCulprit.direct_tokens)} × {topCulprit.turns_alive} ={" "}
+                {fmtTok(topCulprit.quadratic_tokens)} {t.tokUnit},{" "}
+                {topCulprit.run_percent.toFixed(0)}%) на этапе «
+                {stageLabel(topCulprit.stage, lang)}».
+              </>
+            ) : null}
+          </>
+        ) : (
+          <>
+            Across <b>{metrics.turns} turns</b>, this run spent{" "}
+            <b className="tabular">{fmtUsd(metrics.cost_usd)}</b> (
+            {fmtTok(metrics.total_tokens)} {t.tokUnit}).
+            {waste_summary.tokens > 0 ? (
+              <>
+                {" "}
+                About <b className="tabular">{wastePct.toFixed(0)}%</b> (
+                {fmtUsd(waste_summary.cost_usd)}, {fmtTok(waste_summary.tokens)} {t.tokUnit}) was
+                avoidable waste.
+              </>
+            ) : null}
+            {metrics.cache_busts_count > 0 ? (
+              <>
+                {" "}
+                Recorded <b>{formatBustsCount(metrics.cache_busts_count, lang)}</b>.
+              </>
+            ) : null}
+            {topCulprit ? (
+              <>
+                {" "}
+                Top culprit: <code>{topCulprit.name}</code> (
+                {fmtTok(topCulprit.direct_tokens)} × {topCulprit.turns_alive} ={" "}
+                {fmtTok(topCulprit.quadratic_tokens)} {t.tokUnit},{" "}
+                {topCulprit.run_percent.toFixed(0)}%) in {stageLabel(topCulprit.stage, lang)}.
+              </>
+            ) : null}
+          </>
+        )}
       </div>
-      <CacheDiffModal dialogRef={dialog} turn={bust} onClose={() => setBust(null)} />
+
+      <HeroBudgetBar
+        title={heroTitle}
+        breakdown={budget_breakdown}
+        totalTokens={metrics.total_tokens}
+        lang={lang}
+        tooltip={tooltipHandlers}
+      />
+
+      <div className="kpi-row">
+        <div className="kpi-tile">
+          <div className="kpi-label">{t.kpiSpent}</div>
+          <div className="kpi-value tabular">
+            {fmtTok(metrics.total_tokens)} {t.tokUnit}
+          </div>
+          <div className="kpi-sub tabular">{fmtUsd(metrics.cost_usd)}</div>
+        </div>
+
+        <div className={`kpi-tile${waste_summary.tokens > 0 ? " warn" : ""}`}>
+          <div className="kpi-label">{t.kpiWasted}</div>
+          <div className="kpi-value tabular">{wastePct.toFixed(0)}%</div>
+          <div className="kpi-sub tabular">
+            {fmtTok(waste_summary.tokens)} {t.tokUnit} · {fmtUsd(waste_summary.cost_usd)}
+          </div>
+        </div>
+
+        <div className={`kpi-tile${metrics.cache_busts_count > 0 ? " warn" : ""}`}>
+          <div className="kpi-label">{t.kpiCacheHit}</div>
+          <div className="kpi-value tabular">{fmtPct(metrics.cache_hit_percent)}</div>
+          <div className="kpi-sub">
+            {metrics.cache_busts_count === 0
+              ? t.bustsZero
+              : formatBustsCount(metrics.cache_busts_count, lang)}
+          </div>
+        </div>
+
+        <div className="kpi-tile">
+          <div className="kpi-label">{t.kpiTurns}</div>
+          <div className="kpi-value tabular">{metrics.turns}</div>
+          <div className="kpi-sub">{formatStagesCount(stageCount, lang)}</div>
+        </div>
+      </div>
+
+      <StagePipeline
+        total={metrics}
+        stages={run.stages}
+        activeStage={activeStage}
+        onSelect={setActiveStage}
+        lang={lang}
+      />
+
+      <section className="card">
+        <div className="card-head">
+          <h2>{t.burnTitle}</h2>
+          <div className="seg-btn-group" role="group" aria-label={t.burnTitle}>
+            <button
+              type="button"
+              className={`seg-btn${burnView === "culprits" ? " active" : ""}`}
+              aria-pressed={burnView === "culprits"}
+              onClick={() => setBurnView("culprits")}
+            >
+              {t.viewCulprits}
+            </button>
+            <button
+              type="button"
+              className={`seg-btn${burnView === "flame" ? " active" : ""}`}
+              aria-pressed={burnView === "flame"}
+              onClick={() => setBurnView("flame")}
+            >
+              {t.viewFlame}
+            </button>
+          </div>
+        </div>
+        <p className="card-sub">{t.burnSub}</p>
+
+        {burnView === "culprits" ? (
+          <CulpritsList culprits={culprits} activeStage={activeStage} lang={lang} />
+        ) : (
+          <Flamegraph
+            stages={filteredFlameStages}
+            scaleTotal={flameScaleTotal}
+            runTotal={flameRunTotal}
+            clickable
+            activeStage={activeStage}
+            onSelectStage={setActiveStage}
+            lang={lang}
+            tooltip={tooltipHandlers}
+          />
+        )}
+      </section>
+
+      <section className="card">
+        <div className="card-head">
+          <h2>{t.timelineTitle}</h2>
+          <span className="card-hint">{t.timelineHint}</span>
+        </div>
+        <p className="card-sub">{t.timelineSub}</p>
+
+        {timelineRes.status === "loading" ? (
+          <progress className="loading-bar" aria-label={t.loadingRun} />
+        ) : timelineRes.status === "error" ? (
+          <p className="alert-banner" role="alert">
+            {timelineRes.message}
+          </p>
+        ) : (
+          <TimelineChart
+            turns={timelineRes.data.turns}
+            activeStage={activeStage}
+            selectedTurnId={selectedTurn?.id ?? null}
+            onSelectTurn={handleSelectTurn}
+            lang={lang}
+            tooltip={tooltipHandlers}
+          />
+        )}
+      </section>
+
+      <section className="card">
+        <div className="card-head">
+          <h2>{t.findingsTitle}</h2>
+        </div>
+        <p className="card-sub">{t.findingsSub}</p>
+        <FindingsList findings={findings} activeStage={activeStage} lang={lang} />
+      </section>
+
+      <TurnDrawer turn={selectedTurn} onClose={handleCloseDrawer} lang={lang} />
+      <VizTooltip data={tooltip} />
     </>
   );
 }

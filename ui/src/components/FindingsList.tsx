@@ -1,53 +1,169 @@
-import type { Findings, Session } from "../api";
-import { number, usd } from "../format";
+import type { Findings } from "../api";
+import { categoryColor, fmtInt, fmtPct, fmtTok, fmtUsd } from "../format";
+import { COPY, type Lang, ruPlural, stageLabel } from "../i18n";
 
-export function FindingsList({ findings, stage, sessions }: {
+interface Props {
   findings: Findings;
-  stage: string | null;
-  sessions: Session[];
-}) {
-  const explosions = findings.tool_output_explosion.filter((item) => !stage || stage === item.stage);
-  const reads = findings.file_reread.filter((item) => !stage || item.stages.includes(stage));
-  const loops = findings.thrashing_loop.filter((item) => !stage || stage === item.stage);
-  const schemas = stage
-    ? findings.schema_tax.filter((item) => sessions.some((session) => session.id === item.session_id))
-    : findings.schema_tax;
+  activeStage: string;
+  lang: Lang;
+}
 
-  if (explosions.length + reads.length + loops.length + schemas.length === 0) {
-    return <p className="muted">No waste findings for this selection.</p>;
+interface FindingCardItem {
+  key: string;
+  typeLabel: string;
+  stage: string;
+  stages: string[];
+  dotColor: string;
+  title: string;
+  detail: string;
+  preview: string;
+  savedTokens: number;
+  savedCostUsd: number | null;
+}
+
+export function FindingsList({ findings, activeStage, lang }: Props) {
+  const t = COPY[lang];
+  const cards: FindingCardItem[] = [];
+
+  for (const [idx, item] of findings.tool_output_explosion.entries()) {
+    const turns = item.turns ?? 1;
+    const direct = item.direct_tokens ?? item.quadratic_tokens;
+    const cat = item.category ?? "tool_result";
+    cards.push({
+      key: `exp:${item.stage}:${item.location}:${idx}`,
+      typeLabel: t.findingTypeExplosion,
+      stage: item.stage,
+      stages: [item.stage],
+      dotColor: categoryColor(cat),
+      title:
+        lang === "ru"
+          ? `${item.location} раздул «${stageLabel(item.stage, lang)}» (${turns}×)`
+          : `${item.location} inflated ${stageLabel(item.stage, lang)} (${turns}×)`,
+      detail:
+        lang === "ru"
+          ? `Блок размером ${fmtInt(direct, lang)} ток повторялся на ${turns} ходах (${fmtInt(item.quadratic_tokens, lang)} квадр. ток${item.run_percent ? `, ${fmtPct(item.run_percent)} прогона` : ""}).`
+          : `A ${fmtInt(direct, lang)}-token block persisted across ${turns} turns (${fmtInt(item.quadratic_tokens, lang)} quadratic tok${item.run_percent ? `, ${fmtPct(item.run_percent)} of run` : ""}).`,
+      preview: item.preview,
+      savedTokens: item.saved_tokens,
+      savedCostUsd: item.saved_cost_usd,
+    });
+  }
+
+  for (const [idx, item] of findings.file_reread.entries()) {
+    const reasonParts: string[] = [];
+    if (item.post_compaction) {
+      reasonParts.push(lang === "ru" ? "после сжатия контекста" : "after context compaction");
+    }
+    if (item.cross_subagent) {
+      reasonParts.push(lang === "ru" ? "между сессиями/субагентами" : "across sessions/subagents");
+    }
+    const reasonText = reasonParts.length > 0 ? ` (${reasonParts.join(", ")})` : "";
+    const stagesText = item.stages.map((s) => stageLabel(s, lang)).join(", ");
+    cards.push({
+      key: `reread:${item.target_path}:${idx}`,
+      typeLabel: t.findingTypeReread,
+      stage: item.stage,
+      stages: item.stages.length > 0 ? item.stages : [item.stage],
+      dotColor: categoryColor("file_read"),
+      title:
+        lang === "ru"
+          ? `${item.target_path} прочитан ${item.count}×`
+          : `${item.target_path} read ${item.count}×`,
+      detail:
+        lang === "ru"
+          ? `Файл повторно читался на этапах: ${stagesText}${reasonText}. Повторные чтения удерживают дубликаты в контексте на ${item.turns} ходах.`
+          : `File re-read in ${stagesText}${reasonText}, keeping duplicate contents alive across ${item.turns} turns.`,
+      preview: item.preview || item.target_path,
+      savedTokens: item.saved_tokens,
+      savedCostUsd: item.saved_cost_usd,
+    });
+  }
+
+  for (const [idx, item] of findings.thrashing_loop.entries()) {
+    cards.push({
+      key: `loop:${item.tool_name}:${idx}`,
+      typeLabel: t.findingTypeThrashing,
+      stage: item.stage,
+      stages: item.stages.length > 0 ? item.stages : [item.stage],
+      dotColor: categoryColor("tool_result"),
+      title:
+        lang === "ru"
+          ? `${item.tool_name} вызван ${item.count} ${ruPlural(item.count, "раз", "раза", "раз")} подряд`
+          : `${item.tool_name} called ${item.count}× consecutively`,
+      detail:
+        lang === "ru"
+          ? item.repeated_args
+            ? `Повторяющиеся ошибочные вызовы с одинаковыми аргументами без промежуточных изменений.`
+            : `Серия повторяющихся ошибочных вызовов одного инструмента.`
+          : item.repeated_args
+            ? `Repeated failing tool calls with identical arguments.`
+            : `Consecutive failing calls to the same tool.`,
+      preview: item.preview || item.tool_name,
+      savedTokens: item.saved_tokens,
+      savedCostUsd: item.saved_cost_usd,
+    });
+  }
+
+  for (const [idx, item] of findings.schema_tax.entries()) {
+    cards.push({
+      key: `schema:${item.session_id}:${idx}`,
+      typeLabel: t.findingTypeSchema,
+      stage: item.stage,
+      stages: item.stages.length > 0 ? item.stages : [item.stage],
+      dotColor: categoryColor("tool_schema"),
+      title:
+        lang === "ru"
+          ? `${item.unused_tools.length} ${ruPlural(item.unused_tools.length, "неиспользуемая схема", "неиспользуемые схемы", "неиспользуемых схем")} тулов (${fmtPct(item.input_percent)} входа)`
+          : `${item.unused_tools.length} unused tool ${item.unused_tools.length === 1 ? "schema" : "schemas"} (${fmtPct(item.input_percent)} of input)`,
+      detail:
+        lang === "ru"
+          ? `Схемы инструментов (${item.unused_tools.join(", ")}) пересылались в сессии #${item.session_id}, но ни разу не вызывались.`
+          : `Unused tool definitions (${item.unused_tools.join(", ")}) were sent in session #${item.session_id} without ever being called.`,
+      preview: item.preview || item.unused_tools.join(", "),
+      savedTokens: item.saved_tokens,
+      savedCostUsd: item.saved_cost_usd,
+    });
+  }
+
+  const visible =
+    activeStage === "all"
+      ? cards
+      : cards.filter(
+          (card) => card.stage === activeStage || card.stages.includes(activeStage),
+        );
+
+  if (visible.length === 0) {
+    return (
+      <p className="muted-note">
+        {activeStage === "all" ? t.noFindingsRun : t.noFindingsStage}
+      </p>
+    );
   }
 
   return (
-    <ul className="findings">
-      {explosions.map((item, index) => (
-        <li key={`explosion-${index}`}>
-          <strong>Tool output explosion</strong>
-          <code>{item.location}</code>
-          <span>{number(item.quadratic_tokens)} quadratic tokens</span>
-          <span>Potential savings {number(item.saved_tokens)} tok · {usd(item.saved_cost_usd)}</span>
-          {item.preview && <details><summary>Output preview</summary><p>{item.preview}</p></details>}
-        </li>
+    <div className="findings-grid">
+      {visible.map((card) => (
+        <article className="finding-card" key={card.key}>
+          <div className="finding-head">
+            <span
+              className="finding-dot"
+              style={{ background: card.dotColor }}
+              aria-hidden="true"
+            />
+            <span className="finding-type">{card.typeLabel}</span>
+            <span className="badge">{stageLabel(card.stage, lang)}</span>
+          </div>
+          <div className="finding-title">{card.title}</div>
+          <div className="finding-detail">{card.detail}</div>
+          {card.preview ? (
+            <div className="finding-preview mono">{card.preview}</div>
+          ) : null}
+          <div className="finding-save tabular">
+            {t.findingSavePrefix} {fmtTok(card.savedTokens)} {t.tokUnit} ·{" "}
+            {fmtUsd(card.savedCostUsd)}
+          </div>
+        </article>
       ))}
-      {reads.map((item) => (
-        <li key={`reread-${item.target_path}`}>
-          <strong>File re-read</strong><code>{item.target_path}</code>
-          <span>{item.count} reads{item.post_compaction ? " · after compaction" : ""}
-            {item.cross_subagent ? " · across sessions" : ""}</span>
-        </li>
-      ))}
-      {loops.map((item, index) => (
-        <li key={`loop-${index}`}>
-          <strong>Thrashing loop</strong><code>{item.tool_name}</code>
-          <span>{item.count} calls · {item.repeated_args ? "repeated arguments" : "consecutive errors"}</span>
-        </li>
-      ))}
-      {schemas.map((item) => (
-        <li key={`schema-${item.session_id}`}>
-          <strong>Schema tax</strong>
-          <span>Session {item.session_id} · {number(item.input_percent)}% of input</span>
-          {item.unused_tools.length > 0 && <span>Unused tools {item.unused_tools.join(", ")}</span>}
-        </li>
-      ))}
-    </ul>
+    </div>
   );
 }

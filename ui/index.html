@@ -1,10 +1,31 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="color-scheme" content="dark light" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%230d0d0d'/%3E%3Crect x='4' y='4' width='8' height='8' rx='2' fill='%23d03b3b'/%3E%3C/svg%3E"
+    />
     <title>Profiler · burndiff</title>
+    <script>
+      (function () {
+        var theme = "dark";
+        var lang = "en";
+        try {
+          var savedTheme = localStorage.getItem("burndiff-theme");
+          if (savedTheme === "light" || savedTheme === "dark") theme = savedTheme;
+          var savedLang = localStorage.getItem("burndiff-lang");
+          if (savedLang === "en" || savedLang === "ru") lang = savedLang;
+        } catch (_) {}
+        document.documentElement.setAttribute("data-theme", theme);
+        document.documentElement.setAttribute("lang", lang);
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) meta.setAttribute("content", theme);
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
