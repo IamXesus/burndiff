@@ -2,7 +2,12 @@ import json
 
 import pytest
 
-from burndiff.analysis.exec_parser import is_exec_output_error, parse_exec_js
+from burndiff.analysis import exec_parser
+from burndiff.analysis.exec_parser import (
+    is_exec_output_error,
+    parse_exec_js,
+    parse_shell_cmd,
+)
 from burndiff.analysis.prompt import prompt_blocks
 from burndiff.ir import tokens
 
@@ -46,6 +51,32 @@ def test_exec_parser_preserves_dynamic_operations_and_rejects_shell_writes():
         ("./src/a.py", True),
     ]
     assert parse_exec_js('const text = "tools.foo()";')[0].tool_name == "exec"
+
+
+def test_shell_lexer_skips_large_scripts_and_preserves_literal_reads(monkeypatch):
+    lexed = []
+    shlex = exec_parser.shlex.shlex
+
+    def bounded_lexer(text, **kwargs):
+        lexed.append(text)
+        assert len(text) <= 4096
+        return shlex(text, **kwargs)
+
+    monkeypatch.setattr(exec_parser.shlex, "shlex", bounded_lexer)
+    body = "print('details')" * 700
+    heredoc = f"python - <<EOF\n{body}\nEOF"
+    inline = f'python -c "{body}"'
+    assert parse_shell_cmd(heredoc).args_key == heredoc
+    assert parse_shell_cmd(inline).target_path is None
+    assert lexed == []
+    assert parse_shell_cmd(f'cat "src/a b.py" | {inline}').target_path == "src/a b.py"
+    assert parse_shell_cmd(f"cat src/a.py | {inline}; echo done").target_path is None
+    assert parse_shell_cmd("rg -n 'def test_' tests/test_exec_parser.py").is_file_read
+    assert parse_shell_cmd("rg 'def test_'").target_path is None
+    code = 'tools.exec_command({cmd:"head -n 3 src/file.py"})'
+    ops = parse_exec_js(code)
+    assert isinstance(ops, tuple) and ops[0].target_path == "src/file.py"
+    assert parse_exec_js(code) is ops
 
 
 @pytest.mark.parametrize(

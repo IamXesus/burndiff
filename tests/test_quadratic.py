@@ -1,16 +1,21 @@
 import json
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
+from threading import Event
 
 import pytest
 
+from burndiff.analysis import quadratic
 from burndiff.analysis.detectors import file_reread, schema_tax
 from burndiff.analysis.prompt import prompt_blocks
 from burndiff.analysis.quadratic import analyze_run, workflow_runs
+from burndiff.importers.antigravity import read_turns as antigravity_turns
 from burndiff.importers.base import import_file
 from burndiff.ir.db import connect
 from burndiff.ir.models import Block, Session, Turn, Usage
 from burndiff.ir.repo import Repository
 from burndiff.ir.tokens import count_tokens
+from burndiff.ir.watch_batch import WatchBatch, WatchSession, WatchTurn
 
 
 @pytest.fixture
@@ -37,6 +42,121 @@ def _turn(index, usage, *, compact=False, meta=None, blocks=()):
         is_compaction=compact,
         meta=meta,
     )
+
+
+def test_watch_tail_rewrite_invalidates_cached_stored_blocks(tmp_path, monkeypatch):
+    db = tmp_path / "watch.db"
+    original = quadratic._lifetimes
+    reads = []
+
+    def observe(repo, turns, boundaries):
+        reads.append([turn["id"] for turn in turns])
+        return original(repo, turns, boundaries)
+
+    monkeypatch.setattr(quadratic, "_lifetimes", observe)
+    records = [
+        {
+            "type": "PLANNER_RESPONSE",
+            "text": "opening",
+            "usage": {"input_tokens": 100, "output_tokens": 1},
+        }
+    ]
+    output = "late event " * 13 + "result"
+
+    def submit():
+        [turn] = antigravity_turns(records)
+        batch = WatchBatch(
+            source="antigravity",
+            source_key="live",
+            label="Live trace",
+            session=WatchSession(source_session_id="watch"),
+            turns=[WatchTurn.from_turn(turn)],
+        )
+        with closing(connect(db)) as conn:
+            return Repository(conn).upsert_watch_batch(batch)
+
+    def analyze():
+        with closing(connect(db, read_only=True)) as conn:
+            return analyze_run(conn, workflow_runs(conn)[0])
+
+    before = submit()
+    initial = analyze()
+    assert analyze() == initial
+    assert len(reads) == 1
+    records.append({"type": "GENERIC", "generic": {"output": output}})
+    after = submit()
+    assert before["max_turn_index"] == after["max_turn_index"] == 0
+    assert after["last_turn_blocks"] == 2
+    updated = analyze()
+    assert len(reads) == 2 and reads[0] == reads[1]
+    blocks = updated.sessions[0].blocks
+    opening_tokens, late_tokens = count_tokens("opening"), count_tokens(output)
+    assert initial.sessions[0].blocks[0].session_percent == 100
+    assert [(b.kind, b.preview, b.direct_tokens) for b in blocks] == [
+        ("msg", "opening", opening_tokens),
+        ("tool_result", output, late_tokens),
+    ]
+    assert updated.flamegraph.quadratic_tokens == opening_tokens + late_tokens
+    assert analyze() == updated
+    assert len(reads) == 2
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            quadratic,
+            "_cached_lifetimes",
+            lambda repo, _, turns, boundaries: original(
+                repo, turns, boundaries, use_prefix=False
+            ),
+        )
+        assert analyze() == updated
+
+
+def test_cold_cache_coalesces_connections_and_copies_results(tmp_path, monkeypatch):
+    db = tmp_path / "flight.db"
+
+    def seed(text):
+        with closing(connect(db)) as conn:
+            repo = Repository(conn)
+            run = repo.upsert_run("proxy", "same-run", "trace")
+            turn = _turn(0, Usage(100))
+            turn.req_blob_id = repo.store_blob({"messages": [text]})
+            repo.write_turns(run["id"], [turn])
+
+    def analyze():
+        with closing(connect(db, read_only=True)) as conn:
+            return analyze_run(conn, workflow_runs(conn)[0])
+
+    seed("original")
+    started, joined = Event(), Event()
+    original = quadratic._lifetimes
+    computations = []
+
+    class ObservedFlight(Future):
+        def result(self, timeout=None):
+            joined.set()
+            return super().result(timeout)
+
+    def compute(repo, turns, boundaries):
+        computations.append(turns[0]["req_blob_id"])
+        started.set()
+        assert joined.wait(5)
+        return original(repo, turns, boundaries)
+
+    monkeypatch.setattr(quadratic, "_lifetimes", compute)
+    monkeypatch.setattr(quadratic, "Future", ObservedFlight)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(analyze)
+        assert started.wait(5)
+        second = pool.submit(analyze)
+        one, two = first.result(timeout=5), second.result(timeout=5)
+
+    assert one == two
+    one.sessions[0].blocks[0].preview = "locally edited"
+    assert analyze() == two
+    assert len(computations) == 1
+    db.rename(tmp_path / "original.db")
+    seed("replacement")
+    assert analyze().sessions[0].blocks[0].preview == "replacement"
+    assert computations == [1, 1]
 
 
 def test_proxy_history_replay_is_one_block_then_new_file_read(repo, monkeypatch):

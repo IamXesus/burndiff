@@ -4,6 +4,7 @@ import json
 import re
 import shlex
 from dataclasses import dataclass
+from functools import lru_cache
 
 _JS_TOKEN = re.compile(
     r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`"""
@@ -18,7 +19,10 @@ _SHELL_READ = {
     "head": {"-q", "-v"},
     "tail": {"-q", "-v"},
     "nl": {"-ba", "-bt", "-bn"},
+    "rg": {"-n", "-N", "-i", "-s", "-S", "-F", "-w", "-x", "--no-heading"},
 }
+_SHELL_LITERAL = re.compile(r"""'[^']*'|"(?:[^"\\]++|\\.)*"|\\.""")
+_MAX_CACHED_TEXT = 4096
 _PRINT_RANGE = re.compile(r"(?:\d+|\$)(?:,(?:\d+|\$))?p")
 _OUTPUT_HEADER = re.compile(r"^(?:Final )?Output:[ \t]*\r?$", re.MULTILINE)
 _EXIT_LINE = re.compile(r"^Process exited with code (-?\d+)[ \t]*\r?$", re.MULTILINE)
@@ -64,25 +68,40 @@ def _read_path(words: list[str]) -> str | None:
                 args = args[1:]
                 continue
         return None
+    if command == "rg":
+        args = args[1:] if len(args) == 2 and not args[1].startswith("-") else []
     return args[0] if len(args) == 1 and args[0] != "-" else None
 
 
-def parse_shell_cmd(cmd: str) -> ParsedOp:
+def _parse_shell_cmd(cmd: str) -> ParsedOp:
     """Recognize a read of one literal path, including a downstream pipeline."""
-    path = None
     cmd = cmd.strip()
+    generic = ParsedOp("exec_command", None, False, cmd, cmd)
+    # Multiline shell was never classified as a literal file read. This also
+    # keeps heredoc bodies out of the lexer.
+    if "\n" in cmd:
+        return generic
+    header = cmd
+    if len(cmd) > _MAX_CACHED_TEXT:
+        if cmd.split(maxsplit=1)[0] not in {*_SHELL_READ, "sed"}:
+            return generic
+        # Keep quoting boundaries of inline scripts in a read pipeline. A
+        # masked operand cannot itself be mistaken for a literal file path.
+        header = _SHELL_LITERAL.sub(
+            lambda match: "'$'" if len(match[0]) > _MAX_CACHED_TEXT else match[0],
+            cmd,
+        )
+        if len(header) > _MAX_CACHED_TEXT:
+            return generic
+    path = None
     try:
-        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+        lexer = shlex.shlex(header, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         words = list(lexer)
     except ValueError:
         words = []
-    if (
-        words
-        and "\n" not in cmd
-        and not any(
-            word.startswith(("&", ";", "<", ">", "(", ")", "||")) for word in words
-        )
+    if words and not any(
+        word.startswith(("&", ";", "<", ">", "(", ")", "||")) for word in words
     ):
         end = words.index("|") if "|" in words else len(words)
         if end:
@@ -90,6 +109,15 @@ def parse_shell_cmd(cmd: str) -> ParsedOp:
         if path and any(char in path for char in "$*`?[~"):
             path = None
     return ParsedOp("exec_command", path, bool(path), cmd, cmd)
+
+
+_cached_shell_cmd = lru_cache(maxsize=4096)(_parse_shell_cmd)
+
+
+def parse_shell_cmd(cmd: str) -> ParsedOp:
+    if len(cmd) > _MAX_CACHED_TEXT:
+        return _parse_shell_cmd(cmd)
+    return _cached_shell_cmd(cmd)
 
 
 def _literal(token: str) -> str | None:
@@ -162,7 +190,7 @@ def describe_call(name: str, args: object, args_key: str, preview: str) -> Parse
     return ParsedOp(name, path, read and bool(path), args_key, preview)
 
 
-def parse_exec_js(code: str) -> list[ParsedOp]:
+def _parse_exec_js(code: str) -> tuple[ParsedOp, ...]:
     """Return calls in source order. Strings and comments are opaque."""
     matches = [
         match
@@ -198,7 +226,16 @@ def parse_exec_js(code: str) -> list[ParsedOp]:
         key = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
         preview = code[matches[i].start() : matches[end].end()]
         ops.append(describe_call(name, args, key, preview))
-    return ops or [ParsedOp("exec", None, False, code, code)]
+    return tuple(ops) or (ParsedOp("exec", None, False, code, code),)
+
+
+_cached_exec_js = lru_cache(maxsize=4096)(_parse_exec_js)
+
+
+def parse_exec_js(code: str) -> tuple[ParsedOp, ...]:
+    if len(code) > _MAX_CACHED_TEXT:
+        return _parse_exec_js(code)
+    return _cached_exec_js(code)
 
 
 def _script_output(output: str) -> str:
@@ -225,13 +262,23 @@ def _exit_status(output: object) -> bool | None:
     return None
 
 
+def _string_output_error(output: str) -> bool:
+    output = output.strip()
+    return (
+        output.startswith("Script failed")
+        or _exit_status(_script_output(output)) is True
+    )
+
+
+_cached_output_error = lru_cache(maxsize=4096)(_string_output_error)
+
+
 def is_exec_output_error(output: object) -> bool:
     """Inspect an execution envelope without treating stdout as status metadata."""
     if isinstance(output, str):
-        output = output.strip()
-        if output.startswith("Script failed"):
-            return True
-        output = _script_output(output)
+        if len(output) > _MAX_CACHED_TEXT:
+            return _string_output_error(output)
+        return _cached_output_error(output)
     return _exit_status(output) is True
 
 

@@ -2,6 +2,7 @@
 
 import json
 from collections import defaultdict, deque
+from dataclasses import dataclass, field
 
 from burndiff.importers.base import (
     content_blocks,
@@ -44,6 +45,65 @@ def _arguments(value: object) -> object:
 
 
 type Calls = list[tuple[Block, bool]]
+
+
+@dataclass
+class PromptState:
+    calls: dict[str, deque[Calls]] = field(default_factory=lambda: defaultdict(deque))
+    offset: int = 0
+
+
+@dataclass
+class PromptPrefix:
+    head: memoryview
+    suffix: bytes
+    empty: bool
+
+    @classmethod
+    def from_request(
+        cls, provider: str, request: dict, data: bytes
+    ) -> "PromptPrefix | None":
+        key = MESSAGE_KEYS.get(provider)
+        if key is None or not isinstance(history := request.get(key), list):
+            return None
+        before = {name: value for name, value in request.items() if name < key}
+        after = {name: value for name, value in request.items() if name > key}
+        header = (
+            content_text(before)[:-1] + ("," if before else "") + f'"{key}":['
+        ).encode()
+        suffix = ("]" + ("," if after else "") + content_text(after)[1:]).encode()
+        end = len(data) - len(suffix)
+        # Confirm where the top-level array ends, including for old archives.
+        if (
+            data.startswith(header)
+            and data.endswith(suffix)
+            and data[len(header) : end] == content_text(history)[1:-1].encode()
+        ):
+            return cls(memoryview(data)[:end], suffix, not history)
+        return None
+
+    def extend(self, provider: str, data: bytes) -> dict | None:
+        end = len(data) - len(self.suffix)
+        start = len(self.head)
+        if end < start or not (
+            data.startswith(self.head) and data.endswith(self.suffix)
+        ):
+            return None
+        if end == start:
+            return {MESSAGE_KEYS[provider]: []}
+        if not self.empty:
+            if data[start : start + 1] != b",":
+                return None
+            start += 1
+        try:
+            tail = json.loads(b"[" + data[start:end] + b"]")
+        except (ValueError, RecursionError):
+            return None
+        if not tail:
+            return None
+        self.head = memoryview(data)[:end]
+        self.empty = False
+        return {MESSAGE_KEYS[provider]: tail}
 
 
 def call_blocks(name: object, args: object, *, custom: bool = False) -> Calls:
@@ -161,12 +221,15 @@ def response_context(entry: dict) -> list[Block] | None:
     return None
 
 
-def prompt_blocks(provider: str, request: dict) -> list[tuple[tuple, Block]]:
+def prompt_blocks(
+    provider: str, request: dict, *, state: PromptState | None = None
+) -> list[tuple[tuple, Block]]:
     """Extract positioned text plus tool calls, results and declarations."""
     if provider not in MESSAGE_KEYS:
         return []
     blocks = []
-    calls: dict[str, deque[Calls]] = defaultdict(deque)
+    if state is None:
+        state = PromptState()
 
     def call(
         position: tuple,
@@ -179,7 +242,7 @@ def prompt_blocks(provider: str, request: dict) -> list[tuple[tuple, Block]]:
         entries = call_blocks(name, args, custom=custom)
         identity = string(call_id)
         if key := identity or string(name):
-            calls[key].append(entries)
+            state.calls[key].append(entries)
         at = ("call", identity) if identity else position
         for i, (entry, _) in enumerate(entries):
             blocks.append(((*at, i) if entry.token_count is not None else at, entry))
@@ -194,8 +257,11 @@ def prompt_blocks(provider: str, request: dict) -> list[tuple[tuple, Block]]:
         custom: bool = False,
     ) -> None:
         identity = string(call_id)
-        pending = calls.get(identity or string(name) or "")
+        key = identity or string(name) or ""
+        pending = state.calls.get(key)
         origins = pending.popleft() if pending else []
+        if pending is not None and not pending:
+            del state.calls[key]
         entries, images = result_blocks(content, name, origins, error, custom=custom)
         at = ("result", identity) if identity else position
         for i, entry in enumerate(entries):
@@ -216,7 +282,8 @@ def prompt_blocks(provider: str, request: dict) -> list[tuple[tuple, Block]]:
         for i, block in enumerate(content_blocks("msg", system, "system")):
             blocks.append((("system", i), block))
 
-    for index, message in enumerate(messages(provider, request)):
+    history = messages(provider, request)
+    for index, message in enumerate(history, state.offset):
         entry = obj(message)
         role = string(entry.get("role"))
         kind = entry.get("type")
@@ -313,4 +380,5 @@ def prompt_blocks(provider: str, request: dict) -> list[tuple[tuple, Block]]:
                     ((*at, "img", i), image) for i, image in enumerate(images)
                 )
 
+    state.offset += len(history)
     return blocks

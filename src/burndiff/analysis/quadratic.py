@@ -4,12 +4,16 @@ import hashlib
 import json
 import sqlite3
 from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict, deque
-from dataclasses import dataclass, field
+from collections import Counter, OrderedDict, defaultdict, deque
+from concurrent.futures import Future
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import accumulate, groupby
+from pathlib import Path
+from threading import Lock
 
 from burndiff.ir.classify import explicit_run_key, identity
+from burndiff.ir.models import Block
 from burndiff.ir.repo import Repository
 from burndiff.ir.scrub import REDACTED, content_text
 from burndiff.ir.tokens import count_tokens
@@ -21,7 +25,7 @@ from .pricing import (
     resolve_bust_cost,
     resolve_turn_cost,
 )
-from .prompt import prompt_blocks
+from .prompt import PromptPrefix, PromptState, prompt_blocks
 
 TOOL_OUTPUTS = {"tool_result", "file_read"}
 DEFAULT_STAGE = "default"
@@ -142,7 +146,7 @@ def dedupe_run_turns(rows) -> list[sqlite3.Row]:
     return [row for row in turns if row["id"] not in pairs]
 
 
-@dataclass
+@dataclass(slots=True)
 class BlockBurn:
     session_id: int
     stage: str
@@ -217,35 +221,74 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _lifetimes(
+def _archived(turn: dict) -> bool:
+    return turn["source"] in ("proxy", "demo") and turn["req_blob_id"] is not None
+
+
+def _archived_lifetimes(
     repo: Repository,
     turns: list[dict],
     boundaries: list[int],
+    *,
+    use_prefix: bool,
 ) -> list[BlockBurn]:
-    positions = {turn["turn_index"]: i for i, turn in enumerate(turns)}
-    indices = list(positions)
-    by_id = {turn["id"]: turn for turn in turns}
     active: dict[tuple, BlockBurn] = {}
     seen_events: dict[tuple, BlockBurn] = {}
     blocks = []
-    restored = set()
     previous = -1
+    provider = None
+    prefix = None
+    state = PromptState()
+    occurrences: Counter = Counter()
+    # Keep only queued origins. A result in a new tail can mark one of them
+    # (and the first occurrence of its event) as failed.
+    pending: dict[int, tuple[Block, BlockBurn, BlockBurn]] = {}
 
     for turn in turns:
-        archived = turn["source"] in ("proxy", "demo")
+        archived = _archived(turn)
         index = turn["turn_index"]
-        if bisect_right(boundaries, index) > bisect_right(boundaries, previous) or not (
-            archived and turn["req_blob_id"] is not None
-        ):
-            active.clear()
+        reset = not archived or bisect_right(boundaries, index) > bisect_right(
+            boundaries, previous
+        )
+        data = repo.read_blob(turn["req_blob_id"]) if archived else b""
+        request = (
+            prefix.extend(provider, data)
+            if not reset and prefix is not None and provider == turn["provider"]
+            else None
+        )
+        append = request is not None
+        if not append:
+            for block in active.values():
+                block.last_seen_turn = previous
+            if reset:
+                active.clear()
+            provider = turn["provider"]
+            prefix = None
+            state = PromptState()
+            occurrences.clear()
+            pending.clear()
+            if archived:
+                request = json.loads(data)
+                if use_prefix:
+                    prefix = PromptPrefix.from_request(provider, request, data)
         previous = index
-        if not (archived and turn["req_blob_id"] is not None):
+        if not archived:
             continue
-        request = json.loads(repo.read_blob(turn["req_blob_id"]))
-        restored.add(turn["id"])
-        current = {}
-        occurrences: Counter = Counter()
-        for position, block in prompt_blocks(turn["provider"], request):
+
+        positioned = prompt_blocks(provider, request, state=state)
+        queued = {
+            id(block)
+            for entries in state.calls.values()
+            for call in entries
+            for block, _ in call
+        }
+        for key in pending.keys() - queued:
+            origin, block, first_event = pending.pop(key)
+            block.is_error |= origin.is_error
+            first_event.is_error |= origin.is_error
+
+        current = active if append else {}
+        for position, block in positioned:
             text = content_text(block.content)
             args_hash = (
                 _digest(content_text(block.args)) if block.args is not None else None
@@ -290,26 +333,46 @@ def _lifetimes(
             existing.is_error |= block.is_error
             if event is not None:
                 seen_events[event].is_error |= block.is_error
+            if prefix is not None and id(block) in queued:
+                pending[id(block)] = (block, existing, seen_events.get(event, existing))
             current[key] = existing
         active = current
+
+    for block in active.values():
+        block.last_seen_turn = previous
+    return blocks
+
+
+def _lifetimes(
+    repo: Repository,
+    turns: list[dict],
+    boundaries: list[int],
+    *,
+    use_prefix: bool = True,
+) -> list[BlockBurn]:
+    positions = {turn["turn_index"]: i for i, turn in enumerate(turns)}
+    indices = list(positions)
+    by_id = {turn["id"]: turn for turn in turns}
+    blocks = _archived_lifetimes(repo, turns, boundaries, use_prefix=use_prefix)
+    stored_ids = tuple(turn["id"] for turn in turns if not _archived(turn))
+    if not stored_ids:
+        return blocks
 
     @lru_cache(maxsize=256)
     def measured_tokens(blob_id: int) -> int:
         text = repo.read_blob(blob_id).decode()
         return count_tokens(text) if text else 0
 
-    placeholders = ", ".join("?" for _ in by_id)
+    placeholders = ", ".join("?" for _ in stored_ids)
     stored = repo.conn.execute(
         f"""
         SELECT b.* FROM blocks AS b JOIN turns AS t ON b.turn_id = t.id
         WHERE b.turn_id IN ({placeholders}) ORDER BY t.turn_index, b.block_index
         """,
-        tuple(by_id),
+        stored_ids,
     )
     pending = defaultdict(deque)
     for row in stored:
-        if row["turn_id"] in restored:
-            continue
         first = row["first_seen_turn"]
         if first not in positions:
             continue
@@ -395,6 +458,97 @@ def _attribute(
         )
 
 
+_LIFETIME_CACHE_SIZE = 1024
+_lifetime_cache: OrderedDict[tuple, tuple[BlockBurn, ...]] = OrderedDict()
+_lifetime_flights: dict[tuple, Future[tuple[BlockBurn, ...]]] = {}
+_lifetime_lock = Lock()
+
+
+def _database_identity(conn: sqlite3.Connection) -> tuple:
+    filename = next(
+        row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main"
+    )
+    if filename:
+        try:
+            stat = Path(filename).stat()
+        except OSError:
+            pass
+        else:
+            return filename, stat.st_dev, stat.st_ino
+    return (id(conn),)
+
+
+def _stored_block_watermark(conn: sqlite3.Connection, turns: list[dict]) -> tuple:
+    stored_ids = tuple(turn["id"] for turn in turns if not _archived(turn))
+    if not stored_ids:
+        return (0, 0)
+    placeholders = ", ".join("?" for _ in stored_ids)
+    return tuple(
+        conn.execute(
+            f"SELECT COUNT(*), COALESCE(MAX(id), 0) FROM blocks WHERE turn_id IN ({placeholders})",
+            stored_ids,
+        ).fetchone()
+    )
+
+
+def _cached_lifetimes(
+    repo: Repository, db_identity: tuple, turns: list[dict], boundaries: list[int]
+) -> list[BlockBurn]:
+    # A connection's ID can be reused after it closes. Keep transient databases
+    # out of the process-wide cache.
+    if len(db_identity) == 1:
+        return _lifetimes(repo, turns, boundaries)
+    fingerprint = tuple(
+        (
+            turn["id"],
+            turn["turn_index"],
+            turn["req_blob_id"],
+            turn["is_compaction"],
+            turn["source"],
+            turn["stage"],
+            turn["provider"],
+        )
+        for turn in turns
+    )
+    key = (
+        db_identity,
+        turns[0]["session_id"],
+        fingerprint,
+        _stored_block_watermark(repo.conn, turns),
+        tuple(boundaries),
+    )
+    with _lifetime_lock:
+        raw = _lifetime_cache.get(key)
+        if raw is not None:
+            _lifetime_cache.move_to_end(key)
+        flight = _lifetime_flights.get(key) if raw is None else None
+        owner = raw is None and flight is None
+        if owner:
+            flight = _lifetime_flights[key] = Future()
+
+    if owner:
+        try:
+            raw = tuple(_lifetimes(repo, turns, boundaries))
+        except BaseException as error:
+            flight.set_exception(error)
+            raise
+        else:
+            with _lifetime_lock:
+                _lifetime_cache[key] = raw
+                if len(_lifetime_cache) > _LIFETIME_CACHE_SIZE:
+                    _lifetime_cache.popitem(last=False)
+            flight.set_result(raw)
+        finally:
+            with _lifetime_lock:
+                del _lifetime_flights[key]
+    elif flight is not None:
+        raw = flight.result()
+
+    # Published snapshots stay private and are never mutated. Both live
+    # attribution and callers receive their own copies.
+    return [replace(block) for block in raw]
+
+
 def analyze_run(
     conn: sqlite3.Connection,
     run: WorkflowRun,
@@ -402,8 +556,23 @@ def analyze_run(
     *,
     turn_ids: set[int] | None = None,
 ) -> RunBurn:
+    if conn.in_transaction:
+        return _analyze_run(conn, run, catalog, turn_ids)
+    # CLI callers also need one snapshot for the turn list, watermark and blocks.
+    with conn:
+        conn.execute("BEGIN")
+        return _analyze_run(conn, run, catalog, turn_ids)
+
+
+def _analyze_run(
+    conn: sqlite3.Connection,
+    run: WorkflowRun,
+    catalog: PricingCatalog | None,
+    turn_ids: set[int] | None,
+) -> RunBurn:
     if catalog is None:
         catalog = load_pricing()
+    db_identity = _database_identity(conn)
     placeholders = ", ".join("?" for _ in run.run_ids)
     rows = conn.execute(
         f"""
@@ -439,7 +608,7 @@ def analyze_run(
             continue
         # A filtered-out compaction still ends the lifetime of earlier blocks.
         boundaries = [row["turn_index"] for row in session_rows if row["is_compaction"]]
-        blocks = _lifetimes(repo, turns, boundaries)
+        blocks = _cached_lifetimes(repo, db_identity, turns, boundaries)
         _attribute(turns, blocks, catalog)
         session = SessionBurn(session_id, bool(turns[0]["is_sidechain"]), turns, blocks)
         sessions.append(session)

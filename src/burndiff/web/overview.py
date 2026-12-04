@@ -127,7 +127,7 @@ def read_slice(
             (row for row in rows if row["id"] not in pairs),
             key=lambda row: (row["session_id"], row["turn_index"]),
         )
-        if hide_noise and len(canonical) == 1:
+        if hide_noise and (run.run_kind == "background" or len(canonical) == 1):
             continue
         if (
             q

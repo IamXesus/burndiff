@@ -22,6 +22,10 @@ function readRoute(): Route {
 const DEFAULT_FILTERS: Filters = { source: "", model: "", period: "all", hideNoise: true };
 const EMPTY_RUNS: RunSummary[] = [];
 
+function isNoise(run: RunSummary) {
+  return run.is_single_turn || run.run_kind === "background";
+}
+
 export function App() {
   const [route, setRoute] = useState(readRoute);
   const [lang, setLang] = useState(readInitialLang);
@@ -72,12 +76,13 @@ export function App() {
     return () => window.removeEventListener("storage", onStorage);
   }, []);
 
-  const legacyRun = lastRun ?? readyRuns.find((run) => !run.is_single_turn)?.id ?? readyRuns[0]?.id;
+  const visibleRuns = filters.hideNoise ? readyRuns.filter((run) => !isNoise(run)) : readyRuns;
+  const legacyRun = visibleRuns.find((run) => run.id === lastRun)?.id ??
+    visibleRuns.find((run) => !isNoise(run))?.id ?? visibleRuns[0]?.id;
   const id = route.page === "detail" ? route.id : route.page === "legacy" ? legacyRun : undefined;
-  const compareRuns = readyRuns.filter((run) =>
+  const compareRuns = visibleRuns.filter((run) =>
     (!filters.source || (run.sources ?? [run.source]).includes(filters.source)) &&
     (!filters.model || run.models?.includes(filters.model)) &&
-    (!filters.hideNoise || !run.is_single_turn) &&
     (filters.period === "all" || (run.last_turn_at != null &&
       Date.parse(run.last_turn_at) >= Date.now() - { "24h": 1, "7d": 7, "30d": 30 }[filters.period] * 86400000)),
   );
