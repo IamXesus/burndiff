@@ -15,8 +15,8 @@ export function StagePipeline({ total, stages, activeStage, onSelect, lang }: Pr
   const keys = orderedStages(Object.keys(stages));
 
   const useCost = keys.every((k) => stages[k]?.cost_usd !== null);
-  const maxVal = Math.max(
-    1,
+  const rawMax = Math.max(
+    0,
     ...keys.map((k) => {
       const m = stages[k];
       return useCost ? (m?.cost_usd ?? 0) : (m?.total_tokens ?? 0);
@@ -41,7 +41,7 @@ export function StagePipeline({ total, stages, activeStage, onSelect, lang }: Pr
         turns: m.turns,
         cost: m.cost_usd,
         tokens: m.total_tokens,
-        pct: Math.min(100, (val / maxVal) * 100),
+        pct: rawMax > 0 ? Math.min(100, (val / rawMax) * 100) : 0,
       };
     }),
   ];

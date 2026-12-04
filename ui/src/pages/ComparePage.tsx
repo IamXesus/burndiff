@@ -16,7 +16,7 @@ import {
   runOptionLabel,
   statNumber,
 } from "../format";
-import { COPY, type Lang, categoryLabel, stageLabel } from "../i18n";
+import { COPY, type Lang, categoryLabel, formatRunsCount, stageLabel } from "../i18n";
 
 interface Props {
   runs: Run[];
@@ -28,16 +28,78 @@ interface RefOption {
   label: string;
 }
 
-function buildOptions(pool: Run[], useVersions: boolean): RefOption[] {
-  if (useVersions) {
-    const versions = Array.from(
-      new Set(pool.map((r) => r.version).filter((v): v is string => Boolean(v))),
-    );
-    if (versions.length >= 2) {
-      return versions.map((v) => ({ value: v, label: v }));
+interface SelectableGroups {
+  versions: RefOption[];
+  runs: RefOption[];
+  allValues: string[];
+  defaults: [string, string];
+}
+
+function buildSelectableGroups(
+  pool: Run[],
+  allowVersions: boolean,
+  lang: Lang,
+): SelectableGroups {
+  const runOptions: RefOption[] = pool.map((r) => ({
+    value: String(r.id),
+    label: runOptionLabel(r),
+  }));
+
+  const versionOptions: RefOption[] = [];
+  if (allowVersions) {
+    const counts = new Map<string, number>();
+    for (const run of pool) {
+      if (run.version) {
+        counts.set(run.version, (counts.get(run.version) ?? 0) + 1);
+      }
+    }
+    const poolRunIds = new Set<number>();
+    for (const run of pool) {
+      for (const id of run.run_ids) poolRunIds.add(id);
+    }
+
+    for (const [ver, count] of counts.entries()) {
+      // Backend resolves numeric refs as run_id before version; skip colliding numeric versions.
+      const collidesWithId = /^\d+$/.test(ver) && poolRunIds.has(Number(ver));
+      if (collidesWithId) continue;
+      versionOptions.push({
+        value: ver,
+        label: count > 1 ? `${ver} (${formatRunsCount(count, lang)})` : ver,
+      });
     }
   }
-  return pool.map((r) => ({ value: String(r.id), label: runOptionLabel(r) }));
+
+  const allValues = [
+    ...versionOptions.map((o) => o.value),
+    ...runOptions.map((o) => o.value),
+  ];
+
+  const defaults: [string, string] =
+    versionOptions.length >= 2
+      ? [versionOptions[0].value, versionOptions[1].value]
+      : [runOptions[0]?.value ?? "", runOptions[1]?.value ?? runOptions[0]?.value ?? ""];
+
+  return { versions: versionOptions, runs: runOptions, allValues, defaults };
+}
+
+type VerdictKind = "improvement" | "regression" | "mixed" | "neutral";
+
+function computeVerdict(
+  dTok: number | null,
+  dCost: number | null,
+): VerdictKind {
+  const tokDir = dTok === null || dTok === 0 ? 0 : dTok < 0 ? -1 : 1;
+  const costDir = dCost === null || dCost === 0 ? 0 : dCost < 0 ? -1 : 1;
+  if ((tokDir < 0 && costDir > 0) || (tokDir > 0 && costDir < 0)) {
+    return "mixed";
+  }
+  if (tokDir > 0 || costDir > 0) {
+    return "regression";
+  }
+  if (tokDir < 0 || costDir < 0) {
+    return "improvement";
+  }
+  return "neutral";
 }
 
 export function ComparePage({ runs, lang }: Props) {
@@ -55,43 +117,47 @@ export function ComparePage({ runs, lang }: Props) {
     [runs],
   );
 
-  const [selectedFlow, setSelectedFlow] = useState<string>(() => flows[0] ?? "__all__");
+  const [selectedFlow, setSelectedFlow] = useState<string>(() => {
+    const comparable = flows.find(
+      (flow) => runs.filter((r) => r.flow === flow).length >= 2,
+    );
+    return comparable ?? "__all__";
+  });
   const [stat, setStat] = useState<Statistic>("median");
 
-  const pool = useMemo(() => {
-    if (selectedFlow === "__all__") return runs;
-    const filtered = runs.filter((r) => r.flow === selectedFlow);
-    return filtered.length >= 2 ? filtered : runs;
-  }, [runs, selectedFlow]);
-
-  const effectiveFlow =
-    selectedFlow !== "__all__" && runs.filter((r) => r.flow === selectedFlow).length >= 2
-      ? selectedFlow
-      : null;
-
-  const options = useMemo(
-    () => buildOptions(pool, effectiveFlow !== null),
-    [pool, effectiveFlow],
+  const pool = useMemo(
+    () =>
+      selectedFlow === "__all__"
+        ? runs
+        : runs.filter((r) => r.flow === selectedFlow),
+    [runs, selectedFlow],
   );
 
-  const [baseRef, setBaseRef] = useState<string>(() => options[0]?.value ?? "");
-  const [candRef, setCandRef] = useState<string>(
-    () => options[1]?.value ?? options[0]?.value ?? "",
+  const effectiveFlow = selectedFlow === "__all__" ? null : selectedFlow;
+
+  const groups = useMemo(
+    () => buildSelectableGroups(pool, effectiveFlow !== null, lang),
+    [pool, effectiveFlow, lang],
   );
 
-  const effectiveBaseRef = options.some((o) => o.value === baseRef)
+  const [baseRef, setBaseRef] = useState<string>(() => groups.defaults[0]);
+  const [candRef, setCandRef] = useState<string>(() => groups.defaults[1]);
+
+  const effectiveBaseRef = groups.allValues.includes(baseRef)
     ? baseRef
-    : (options[0]?.value ?? "");
-  const effectiveCandRef = options.some((o) => o.value === candRef)
+    : groups.defaults[0];
+  const effectiveCandRef = groups.allValues.includes(candRef)
     ? candRef
-    : (options[1]?.value ?? options[0]?.value ?? "");
+    : groups.defaults[1];
+
+  const hasEnoughInScope = pool.length >= 2;
 
   const queryPath = useMemo(() => {
-    if (options.length < 2 || !effectiveBaseRef || !effectiveCandRef) return null;
+    if (!hasEnoughInScope || !effectiveBaseRef || !effectiveCandRef) return null;
     const params = new URLSearchParams({ a: effectiveBaseRef, b: effectiveCandRef });
     if (effectiveFlow) params.set("flow", effectiveFlow);
     return `/api/compare?${params.toString()}`;
-  }, [options.length, effectiveBaseRef, effectiveCandRef, effectiveFlow]);
+  }, [hasEnoughInScope, effectiveBaseRef, effectiveCandRef, effectiveFlow]);
 
   const cmpRes = useResource<Comparison>(queryPath);
   const cmp = cmpRes.status === "ready" ? cmpRes.data : null;
@@ -144,14 +210,15 @@ export function ComparePage({ runs, lang }: Props) {
   const costPctDelta =
     aCost !== null && aCost > 0 && dCost !== null ? (dCost / aCost) * 100 : null;
 
-  const isImproved =
-    dTok !== null
-      ? dTok < 0 || (dTok === 0 && (dCost === null || dCost <= 0))
-      : dCost !== null
-        ? dCost <= 0
-        : true;
-  const isRegressed =
-    (dTok !== null && dTok > 0) || (dCost !== null && dCost > 0 && (dTok ?? 0) >= 0);
+  const verdict = computeVerdict(dTok, dCost);
+  const verdictClass =
+    verdict === "improvement"
+      ? "tldr good"
+      : verdict === "mixed"
+        ? "tldr mixed"
+        : verdict === "neutral"
+          ? "tldr neutral"
+          : "tldr";
 
   const stages = cmp ? orderedStages(Object.keys(cmp.stages)) : [];
   const maxStageTok = Math.max(
@@ -174,6 +241,9 @@ export function ComparePage({ runs, lang }: Props) {
     avgCostA !== null && avgCostB !== null ? avgCostB - avgCostA : null;
 
   const topDriver = cmp?.top_drivers?.[0] ?? null;
+  const aRunsCount = cmp ? formatRunsCount(cmp.a_run_ids.length, lang) : "";
+  const bRunsCount = cmp ? formatRunsCount(cmp.b_run_ids.length, lang) : "";
+  const statLabel = stat === "median" ? t.compareMedian : t.compareP90;
 
   const signPct = (pct: number | null) => {
     if (pct === null) return "—";
@@ -198,6 +268,27 @@ export function ComparePage({ runs, lang }: Props) {
     const good = higherIsBetter ? delta > 0 : delta < 0;
     return `verdict-value tabular ${good ? "good" : "bad"}`;
   };
+
+  const renderRefOptions = () => (
+    <>
+      {groups.versions.length > 0 ? (
+        <optgroup label={t.compareOptVersions}>
+          {groups.versions.map((opt) => (
+            <option key={`v:${opt.value}`} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </optgroup>
+      ) : null}
+      <optgroup label={t.compareOptRuns}>
+        {groups.runs.map((opt) => (
+          <option key={`r:${opt.value}`} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </optgroup>
+    </>
+  );
 
   const metricRows: {
     label: string;
@@ -321,7 +412,11 @@ export function ComparePage({ runs, lang }: Props) {
               id={flowSelectId}
               className="run-select"
               value={selectedFlow}
-              onChange={(e) => setSelectedFlow(e.target.value)}
+              onChange={(e) => {
+                setSelectedFlow(e.target.value);
+                setBaseRef("");
+                setCandRef("");
+              }}
             >
               {flows.map((flow) => (
                 <option key={flow} value={flow}>
@@ -332,41 +427,37 @@ export function ComparePage({ runs, lang }: Props) {
             </select>
           </div>
 
-          <div className="selector-group">
-            <label htmlFor={baseSelectId}>{t.compareBaseline}</label>
-            <select
-              id={baseSelectId}
-              className="run-select"
-              value={effectiveBaseRef}
-              onChange={(e) => setBaseRef(e.target.value)}
-            >
-              {options.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
+          {hasEnoughInScope ? (
+            <>
+              <div className="selector-group">
+                <label htmlFor={baseSelectId}>{t.compareBaseline}</label>
+                <select
+                  id={baseSelectId}
+                  className="run-select"
+                  value={effectiveBaseRef}
+                  onChange={(e) => setBaseRef(e.target.value)}
+                >
+                  {renderRefOptions()}
+                </select>
+              </div>
 
-          <span className="arrow" aria-hidden="true">
-            →
-          </span>
+              <span className="arrow" aria-hidden="true">
+                →
+              </span>
 
-          <div className="selector-group">
-            <label htmlFor={candSelectId}>{t.compareCandidate}</label>
-            <select
-              id={candSelectId}
-              className="run-select"
-              value={effectiveCandRef}
-              onChange={(e) => setCandRef(e.target.value)}
-            >
-              {options.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
+              <div className="selector-group">
+                <label htmlFor={candSelectId}>{t.compareCandidate}</label>
+                <select
+                  id={candSelectId}
+                  className="run-select"
+                  value={effectiveCandRef}
+                  onChange={(e) => setCandRef(e.target.value)}
+                >
+                  {renderRefOptions()}
+                </select>
+              </div>
+            </>
+          ) : null}
 
           {cmp?.mode === "group" ? (
             <div className="seg-btn-group" role="group" aria-label="Aggregation statistic">
@@ -392,29 +483,54 @@ export function ComparePage({ runs, lang }: Props) {
         <h2 style={{ marginBottom: 0 }}>{t.compareQuestion}</h2>
       </section>
 
-      {cmpRes.status === "loading" ? (
+      {!hasEnoughInScope ? (
+        <section className="card">
+          <p className="muted-note" role="status">
+            {effectiveFlow ? t.compareNeedTwoInFlow(effectiveFlow) : t.compareNeedTwo}
+          </p>
+        </section>
+      ) : null}
+
+      {hasEnoughInScope && cmpRes.status === "loading" ? (
         <progress className="loading-bar" aria-label={t.loadingCompare} />
       ) : null}
 
-      {cmpRes.status === "error" ? (
+      {hasEnoughInScope && cmpRes.status === "error" ? (
         <p className="alert-banner" role="alert">
           {t.errorCompare} {cmpRes.message}
         </p>
       ) : null}
 
-      {cmp ? (
+      {hasEnoughInScope && cmp ? (
         <>
-          <div
-            className={`tldr${isRegressed ? "" : " good"}`}
-            data-verdict={isRegressed ? "regression" : "improvement"}
-          >
-            {isRegressed ? (
+          <div className={verdictClass} data-verdict={verdict}>
+            {verdict === "neutral" ? (
               lang === "ru" ? (
                 <>
-                  Регрессия. Кандидат <b>{cmp.b_ref}</b> расходует больше:{" "}
-                  <b className="tabular">{signPct(tokPctDelta)}</b> токенов ({fmtSignedTok(dTok)}) и{" "}
-                  <b className="tabular">{signPct(costPctDelta)}</b> стоимости ({fmtSignedUsd(dCost)}
-                  ). Попадания в кэш: {fmtPct(aCache)} → {fmtPct(bCache)}, слёты кэша:{" "}
+                  Без изменений между <b>{cmp.a_ref}</b> и <b>{cmp.b_ref}</b>: токены{" "}
+                  <b className="tabular">{signPct(tokPctDelta)}</b> ({fmtSignedTok(dTok)}) и
+                  стоимость <b className="tabular">{signPct(costPctDelta)}</b> (
+                  {fmtSignedUsd(dCost)}). Попадания в кэш: {fmtPct(aCache)} → {fmtPct(bCache)},
+                  слёты кэша: {aBusts ?? "—"} → {bBusts ?? "—"}.
+                </>
+              ) : (
+                <>
+                  No net change between <b>{cmp.a_ref}</b> and <b>{cmp.b_ref}</b>: tokens{" "}
+                  <b className="tabular">{signPct(tokPctDelta)}</b> ({fmtSignedTok(dTok)}) and cost{" "}
+                  <b className="tabular">{signPct(costPctDelta)}</b> ({fmtSignedUsd(dCost)}). Cache
+                  hit rate: {fmtPct(aCache)} → {fmtPct(bCache)}; cache busts: {aBusts ?? "—"} →{" "}
+                  {bBusts ?? "—"}.
+                </>
+              )
+            ) : verdict === "mixed" ? (
+              lang === "ru" ? (
+                <>
+                  Смешанный результат для <b>{cmp.b_ref}</b>: токены{" "}
+                  {(dTok ?? 0) < 0 ? "снизились" : "выросли"} на{" "}
+                  <b className="tabular">{signPct(tokPctDelta)}</b> ({fmtSignedTok(dTok)}), но
+                  стоимость {(dCost ?? 0) > 0 ? "выросла" : "снизилась"} на{" "}
+                  <b className="tabular">{signPct(costPctDelta)}</b> ({fmtSignedUsd(dCost)}).
+                  Попадания в кэш: {fmtPct(aCache)} → {fmtPct(bCache)}, слёты кэша:{" "}
                   {aBusts ?? "—"} → {bBusts ?? "—"}.
                   {topDriver ? (
                     <>
@@ -426,11 +542,45 @@ export function ComparePage({ runs, lang }: Props) {
                 </>
               ) : (
                 <>
-                  Regression detected. Candidate <b>{cmp.b_ref}</b> uses{" "}
-                  <b className="tabular">{signPct(tokPctDelta)}</b> tokens ({fmtSignedTok(dTok)}) and{" "}
-                  <b className="tabular">{signPct(costPctDelta)}</b> cost ({fmtSignedUsd(dCost)}).
-                  Cache hit rate: {fmtPct(aCache)} → {fmtPct(bCache)}; cache busts:{" "}
-                  {aBusts ?? "—"} → {bBusts ?? "—"}.
+                  Mixed result for <b>{cmp.b_ref}</b>: tokens{" "}
+                  {(dTok ?? 0) < 0 ? "decreased" : "increased"} by{" "}
+                  <b className="tabular">{signPct(tokPctDelta)}</b> ({fmtSignedTok(dTok)}), while
+                  cost {(dCost ?? 0) > 0 ? "increased" : "decreased"} by{" "}
+                  <b className="tabular">{signPct(costPctDelta)}</b> ({fmtSignedUsd(dCost)}). Cache
+                  hit rate: {fmtPct(aCache)} → {fmtPct(bCache)}; cache busts: {aBusts ?? "—"} →{" "}
+                  {bBusts ?? "—"}.
+                  {topDriver ? (
+                    <>
+                      {" "}
+                      Top driver: <code>{topDriver.name}</code> (
+                      {fmtSignedTok(topDriver.quadratic_tokens)} {t.tokUnit}).
+                    </>
+                  ) : null}
+                </>
+              )
+            ) : verdict === "regression" ? (
+              lang === "ru" ? (
+                <>
+                  Регрессия. Кандидат <b>{cmp.b_ref}</b> расходует больше: токены{" "}
+                  <b className="tabular">{signPct(tokPctDelta)}</b> ({fmtSignedTok(dTok)}) и
+                  стоимость <b className="tabular">{signPct(costPctDelta)}</b> (
+                  {fmtSignedUsd(dCost)}). Попадания в кэш: {fmtPct(aCache)} → {fmtPct(bCache)},
+                  слёты кэша: {aBusts ?? "—"} → {bBusts ?? "—"}.
+                  {topDriver ? (
+                    <>
+                      {" "}
+                      Главный фактор: <code>{topDriver.name}</code> (
+                      {fmtSignedTok(topDriver.quadratic_tokens)} {t.tokUnit}).
+                    </>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  Regression detected. Candidate <b>{cmp.b_ref}</b> uses more: tokens{" "}
+                  <b className="tabular">{signPct(tokPctDelta)}</b> ({fmtSignedTok(dTok)}) and cost{" "}
+                  <b className="tabular">{signPct(costPctDelta)}</b> ({fmtSignedUsd(dCost)}). Cache
+                  hit rate: {fmtPct(aCache)} → {fmtPct(bCache)}; cache busts: {aBusts ?? "—"} →{" "}
+                  {bBusts ?? "—"}.
                   {topDriver ? (
                     <>
                       {" "}
@@ -442,11 +592,11 @@ export function ComparePage({ runs, lang }: Props) {
               )
             ) : lang === "ru" ? (
               <>
-                {isImproved ? "Да, помогли." : "Без изменений."} Кандидат <b>{cmp.b_ref}</b>{" "}
-                экономит <b className="tabular">{signPct(tokPctDelta)}</b> токенов (
-                {fmtSignedTok(dTok)}) и <b className="tabular">{signPct(costPctDelta)}</b>{" "}
-                стоимости ({fmtSignedUsd(dCost)}). Попадания в кэш: {fmtPct(aCache)} →{" "}
-                {fmtPct(bCache)}, слёты кэша: {aBusts ?? "—"} → {bBusts ?? "—"}.
+                Да, помогли. Кандидат <b>{cmp.b_ref}</b> снижает расход: токены{" "}
+                <b className="tabular">{signPct(tokPctDelta)}</b> ({fmtSignedTok(dTok)}) и
+                стоимость <b className="tabular">{signPct(costPctDelta)}</b> (
+                {fmtSignedUsd(dCost)}). Попадания в кэш: {fmtPct(aCache)} → {fmtPct(bCache)},
+                слёты кэша: {aBusts ?? "—"} → {bBusts ?? "—"}.
                 {topDriver ? (
                   <>
                     {" "}
@@ -457,9 +607,8 @@ export function ComparePage({ runs, lang }: Props) {
               </>
             ) : (
               <>
-                {isImproved ? "Yes, changes helped." : "No net change."} Candidate{" "}
-                <b>{cmp.b_ref}</b> changes tokens by{" "}
-                <b className="tabular">{signPct(tokPctDelta)}</b> ({fmtSignedTok(dTok)}) and cost by{" "}
+                Yes, changes helped. Candidate <b>{cmp.b_ref}</b> reduces burn: tokens{" "}
+                <b className="tabular">{signPct(tokPctDelta)}</b> ({fmtSignedTok(dTok)}) and cost{" "}
                 <b className="tabular">{signPct(costPctDelta)}</b> ({fmtSignedUsd(dCost)}). Cache
                 hit rate moved from {fmtPct(aCache)} to {fmtPct(bCache)}, and cache busts went from{" "}
                 {aBusts ?? "—"} to {bBusts ?? "—"}.
@@ -475,6 +624,11 @@ export function ComparePage({ runs, lang }: Props) {
           </div>
 
           <section className="card">
+            {cmp.mode === "group" ? (
+              <p className="card-sub">
+                {t.compareGroupScope(statLabel, aRunsCount, bRunsCount)}
+              </p>
+            ) : null}
             <div className="verdict-grid">
               <div className="verdict-tile">
                 <div className="verdict-label">{t.verdictTokens}</div>
@@ -637,7 +791,9 @@ export function ComparePage({ runs, lang }: Props) {
             <div className="card-head">
               <h2>{t.driversTitle}</h2>
             </div>
-            <p className="card-sub">{t.driversSub}</p>
+            <p className="card-sub">
+              {cmp.mode === "group" ? t.driversSubGroup : t.driversSub}
+            </p>
 
             {cmp.top_drivers.length === 0 ? (
               <p className="muted-note">{t.noDrivers}</p>
@@ -669,11 +825,17 @@ export function ComparePage({ runs, lang }: Props) {
             <div className="card-head">
               <h2>{t.flamesTitle}</h2>
             </div>
-            <p className="card-sub">{t.flamesSub}</p>
+            <p className="card-sub">
+              {cmp.mode === "group"
+                ? t.flamesSubGroup(aRunsCount, bRunsCount)
+                : t.flamesSub}
+            </p>
             <div className="cmp-flames">
               <div className="cmp-flame-col">
                 <h3>
-                  {cmp.a_ref} · {t.pairedBaseLegend} ({fmtTok(totalFlameA)} {t.tokUnit})
+                  {cmp.a_ref} · {t.pairedBaseLegend}
+                  {cmp.mode === "group" ? ` · ${t.flameSumAcross(aRunsCount)}` : ""} (
+                  {fmtTok(totalFlameA)} {t.tokUnit})
                 </h3>
                 <Flamegraph
                   stages={flameAStages}
@@ -690,7 +852,9 @@ export function ComparePage({ runs, lang }: Props) {
               </div>
               <div className="cmp-flame-col">
                 <h3>
-                  {cmp.b_ref} · {t.pairedCandLegend} ({fmtTok(totalFlameB)} {t.tokUnit})
+                  {cmp.b_ref} · {t.pairedCandLegend}
+                  {cmp.mode === "group" ? ` · ${t.flameSumAcross(bRunsCount)}` : ""} (
+                  {fmtTok(totalFlameB)} {t.tokUnit})
                 </h3>
                 <Flamegraph
                   stages={flameBStages}
@@ -723,6 +887,11 @@ export function ComparePage({ runs, lang }: Props) {
           <section className="card">
             <div className="card-head">
               <h2>{t.metricsTitle}</h2>
+              {cmp.mode === "group" ? (
+                <span className="card-hint">
+                  {t.compareGroupScope(statLabel, aRunsCount, bRunsCount)}
+                </span>
+              ) : null}
             </div>
             <div className="table-scroll">
               <table className="data-table">

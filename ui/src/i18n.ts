@@ -147,6 +147,13 @@ export function formatBustsCount(n: number, lang: Lang): string {
   return `${n} cache ${n === 1 ? "bust" : "busts"}`;
 }
 
+export function formatRunsCount(n: number, lang: Lang): string {
+  if (lang === "ru") {
+    return `${n} ${ruPlural(n, "прогон", "прогона", "прогонов")}`;
+  }
+  return `${n} ${n === 1 ? "run" : "runs"}`;
+}
+
 export const COPY = {
   en: {
     skipToContent: "Skip to main content",
@@ -271,10 +278,16 @@ export const COPY = {
     compareAllWorkflows: "All runs",
     compareBaseline: "Baseline",
     compareCandidate: "Candidate",
+    compareOptVersions: "Versions",
+    compareOptRuns: "Individual runs",
     compareQuestion: "Did the changes help?",
     compareNeedTwo: "At least two runs are required to compare.",
+    compareNeedTwoInFlow: (flow: string) =>
+      `Workflow "${flow}" has fewer than 2 runs — select another workflow or "All runs" to compare.`,
     compareMedian: "Median",
     compareP90: "p90",
+    compareGroupScope: (statLabel: string, aCount: string, bCount: string) =>
+      `${statLabel} across group · baseline ${aCount} vs candidate ${bCount}`,
     verdictTokens: "Tokens",
     verdictCost: "Cost",
     verdictCacheHit: "Cache hit rate",
@@ -287,10 +300,15 @@ export const COPY = {
     pairedCandLegend: "candidate",
     driversTitle: "Top change drivers",
     driversSub: "Leaf blocks contributing the largest token and cost deltas.",
+    driversSubGroup:
+      "Leaf blocks by median delta across runs (independent of the Median/p90 toggle above).",
     noDrivers: "No leaf-level token differences detected.",
     flamesTitle: "Side-by-side flamegraphs (same scale)",
     flamesSub:
       "Both flamegraphs share one scale (max of baseline and candidate): narrower width reflects genuine token reduction.",
+    flamesSubGroup: (aCount: string, bCount: string) =>
+      `Same scale over summed group totals (baseline: sum across ${aCount}; candidate: sum across ${bCount}). Narrower width reflects smaller group total, not necessarily lower per-run burn when group sizes differ.`,
+    flameSumAcross: (count: string) => `sum across ${count}`,
     metricsTitle: "Detailed metrics",
     colMetric: "Metric",
     colDelta: "Δ",
@@ -431,10 +449,16 @@ export const COPY = {
     compareAllWorkflows: "Все прогоны",
     compareBaseline: "База",
     compareCandidate: "Кандидат",
+    compareOptVersions: "Версии",
+    compareOptRuns: "Отдельные прогоны",
     compareQuestion: "Помогли ли изменения?",
     compareNeedTwo: "Для сравнения нужно минимум два прогона.",
+    compareNeedTwoInFlow: (flow: string) =>
+      `В воркфлоу «${flow}» меньше двух прогонов — выберите другой воркфлоу или «Все прогоны».`,
     compareMedian: "Медиана",
     compareP90: "p90",
+    compareGroupScope: (statLabel: string, aCount: string, bCount: string) =>
+      `${statLabel} по группе · база ${aCount} vs кандидат ${bCount}`,
     verdictTokens: "Токены",
     verdictCost: "Стоимость",
     verdictCacheHit: "Попадания в кэш",
@@ -448,10 +472,15 @@ export const COPY = {
     pairedCandLegend: "кандидат",
     driversTitle: "Главные причины изменений",
     driversSub: "Листовые блоки, давшие наибольший вклад в изменение токенов и стоимости.",
+    driversSubGroup:
+      "Листовые блоки по медианной дельте между прогонами (не зависит от переключателя Медиана/p90 выше).",
     noDrivers: "Различий по листовым блокам не обнаружено.",
     flamesTitle: "Флеймграфы рядом (один масштаб)",
     flamesSub:
       "Оба графика нарисованы в одном масштабе (по максимуму из базы и кандидата): физическая ширина пропорциональна объёму токенов.",
+    flamesSubGroup: (aCount: string, bCount: string) =>
+      `Один масштаб по сумме всех прогонов в группе (база: сумма по ${aCount}; кандидат: сумма по ${bCount}). При разном числе прогонов ширина показывает сумму группы, а не расход одного прогона.`,
+    flameSumAcross: (count: string) => `сумма по ${count}`,
     metricsTitle: "Подробные метрики",
     colMetric: "Метрика",
     colDelta: "Δ",

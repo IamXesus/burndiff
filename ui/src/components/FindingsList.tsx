@@ -105,20 +105,27 @@ export function FindingsList({ findings, activeStage, lang }: Props) {
   }
 
   for (const [idx, item] of findings.schema_tax.entries()) {
+    const hasUnused = item.unused_tools.length > 0;
     cards.push({
       key: `schema:${item.session_id}:${idx}`,
       typeLabel: t.findingTypeSchema,
       stage: item.stage,
       stages: item.stages.length > 0 ? item.stages : [item.stage],
       dotColor: categoryColor("tool_schema"),
-      title:
-        lang === "ru"
+      title: hasUnused
+        ? lang === "ru"
           ? `${item.unused_tools.length} ${ruPlural(item.unused_tools.length, "неиспользуемая схема", "неиспользуемые схемы", "неиспользуемых схем")} тулов (${fmtPct(item.input_percent)} входа)`
-          : `${item.unused_tools.length} unused tool ${item.unused_tools.length === 1 ? "schema" : "schemas"} (${fmtPct(item.input_percent)} of input)`,
-      detail:
-        lang === "ru"
+          : `${item.unused_tools.length} unused tool ${item.unused_tools.length === 1 ? "schema" : "schemas"} (${fmtPct(item.input_percent)} of input)`
+        : lang === "ru"
+          ? `Схемы тулов занимают ${fmtPct(item.input_percent)} входа`
+          : `Tool schemas consume ${fmtPct(item.input_percent)} of input`,
+      detail: hasUnused
+        ? lang === "ru"
           ? `Схемы инструментов (${item.unused_tools.join(", ")}) пересылались в сессии #${item.session_id}, но ни разу не вызывались.`
-          : `Unused tool definitions (${item.unused_tools.join(", ")}) were sent in session #${item.session_id} without ever being called.`,
+          : `Unused tool definitions (${item.unused_tools.join(", ")}) were sent in session #${item.session_id} without ever being called.`
+        : lang === "ru"
+          ? `Все подключённые инструменты вызывались в сессии #${item.session_id}, но определения их схем суммарно занимают ${fmtPct(item.input_percent)} входных токенов.`
+          : `All attached tools were invoked in session #${item.session_id}, but their schema definitions account for ${fmtPct(item.input_percent)} of input tokens.`,
       preview: item.preview || item.unused_tools.join(", "),
       savedTokens: item.saved_tokens,
       savedCostUsd: item.saved_cost_usd,
@@ -158,10 +165,12 @@ export function FindingsList({ findings, activeStage, lang }: Props) {
           {card.preview ? (
             <div className="finding-preview mono">{card.preview}</div>
           ) : null}
-          <div className="finding-save tabular">
-            {t.findingSavePrefix} {fmtTok(card.savedTokens)} {t.tokUnit} ·{" "}
-            {fmtUsd(card.savedCostUsd)}
-          </div>
+          {card.savedTokens > 0 ? (
+            <div className="finding-save tabular">
+              {t.findingSavePrefix} {fmtTok(card.savedTokens)} {t.tokUnit} ·{" "}
+              {fmtUsd(card.savedCostUsd)}
+            </div>
+          ) : null}
         </article>
       ))}
     </div>

@@ -750,3 +750,262 @@ test("filters Profiler by stage, switches to 2-level Flamegraph, and renders sin
   expect(screen.getByText(/System prompt · 60%/)).toBeTruthy();
   expect(screen.getByText(/Messages · 40%/)).toBeTruthy();
 });
+
+test("R-001/R-002/R-006: respects workflow scope, avoids numeric version collisions, handles zero & mixed verdicts and group labels", async () => {
+  const runs = [
+    { ...baseRun, id: 1, run_ids: [1], flow: "kandev-mvp", version: "v1", label: "v1" },
+    { ...baseRun, id: 2, run_ids: [2], flow: "kandev-mvp", version: "v2", label: "v2" },
+    { ...baseRun, id: 3, run_ids: [3], flow: "experiments", version: "v1", label: "exp-a" },
+    { ...baseRun, id: 4, run_ids: [4], flow: "experiments", version: "v1", label: "exp-b" },
+    { ...baseRun, id: 5, run_ids: [5], flow: "experiments", version: "v2", label: "exp-c" },
+    { ...baseRun, id: 6, run_ids: [6], flow: "solo", version: "v1", label: "only-one" },
+    { ...baseRun, id: 7, run_ids: [7], flow: "numeric", version: "8", label: "num-a" },
+    { ...baseRun, id: 8, run_ids: [8], flow: "numeric", version: "stable", label: "num-b" },
+  ];
+
+  const makeCmp = (overrides: Partial<Comparison>): Comparison => ({
+    flow: "kandev-mvp",
+    mode: "single",
+    a_ref: "v1",
+    b_ref: "v1",
+    a_run_ids: [1],
+    b_run_ids: [1],
+    a: {
+      total_tokens: 1000,
+      cost_usd: 0.003,
+      cache_hit_percent: 50,
+      cache_busts_count: 0,
+      turns: 2,
+      cached_tokens: 500,
+      uncached_tokens: 400,
+      cache_write_tokens: 0,
+      output_tokens: 100,
+      re_reads: 0,
+    },
+    b: {
+      total_tokens: 1000,
+      cost_usd: 0.003,
+      cache_hit_percent: 50,
+      cache_busts_count: 0,
+      turns: 2,
+      cached_tokens: 500,
+      uncached_tokens: 400,
+      cache_write_tokens: 0,
+      output_tokens: 100,
+      re_reads: 0,
+    },
+    delta: {
+      total_tokens: 0,
+      cost_usd: 0,
+      cache_hit_percent: 0,
+      cache_busts_count: 0,
+      turns: 0,
+      cached_tokens: 0,
+      uncached_tokens: 0,
+      cache_write_tokens: 0,
+      output_tokens: 0,
+      re_reads: 0,
+    },
+    stages: {
+      plan: {
+        a: { total_tokens: 1000 },
+        b: { total_tokens: 1000 },
+        delta: { total_tokens: 0 },
+      },
+    },
+    flamegraphs: { a: baseRun.flamegraph, b: baseRun.flamegraph },
+    top_drivers: [],
+    ...overrides,
+  });
+
+  const mixedCmp = makeCmp({
+    flow: "numeric",
+    a_ref: "7",
+    b_ref: "8",
+    a_run_ids: [7],
+    b_run_ids: [8],
+    b: {
+      total_tokens: 500,
+      cost_usd: 0.0195,
+      cache_hit_percent: 50,
+      cache_busts_count: 0,
+      turns: 2,
+      cached_tokens: 250,
+      uncached_tokens: 200,
+      cache_write_tokens: 0,
+      output_tokens: 50,
+      re_reads: 0,
+    },
+    delta: {
+      total_tokens: -500,
+      cost_usd: 0.0165,
+      cache_hit_percent: 0,
+      cache_busts_count: 0,
+      turns: 0,
+      cached_tokens: -250,
+      uncached_tokens: -200,
+      cache_write_tokens: 0,
+      output_tokens: -50,
+      re_reads: 0,
+    },
+  });
+
+  const expGroupCmp = makeCmp({
+    flow: "experiments",
+    mode: "group",
+    a_ref: "v1",
+    b_ref: "v2",
+    a_run_ids: [3, 4],
+    b_run_ids: [5],
+  });
+
+  const expSingleRunsCmp = makeCmp({
+    flow: "experiments",
+    mode: "single",
+    a_ref: "3",
+    b_ref: "4",
+    a_run_ids: [3],
+    b_run_ids: [4],
+  });
+
+  window.location.hash = "#compare";
+  const api = mockApi({
+    "/api/runs": runs,
+    "/api/compare?a=v1&b=v2&flow=kandev-mvp": makeCmp({ a_ref: "v1", b_ref: "v2" }),
+    "/api/compare?a=v1&b=v1&flow=kandev-mvp": makeCmp({ a_ref: "v1", b_ref: "v1" }),
+    "/api/compare?a=v1&b=v2&flow=experiments": expGroupCmp,
+    "/api/compare?a=3&b=4&flow=experiments": expSingleRunsCmp,
+    "/api/compare?a=7&b=8&flow=numeric": mixedCmp,
+  });
+
+  const user = userEvent.setup();
+  render(<App />);
+
+  // R-002: zero delta (v1 -> v1) is neutral, NOT improvement
+  await screen.findByLabelText("Baseline");
+  await user.selectOptions(screen.getByLabelText("Candidate"), "v1");
+  const neutralBanner = await screen.findByText(/No net change between/);
+  expect(neutralBanner.closest("[data-verdict]")?.getAttribute("data-verdict")).toBe("neutral");
+
+  // R-001: solo workflow with 1 run shows scoped notice and never fetches another workflow
+  const callsBeforeSolo = api.mock.calls.length;
+  await user.selectOptions(screen.getByLabelText("Workflow"), "solo");
+  expect(await screen.findByText(/Workflow "solo" has fewer than 2 runs/)).toBeTruthy();
+  expect(api.mock.calls.length).toBe(callsBeforeSolo);
+
+  // R-001 + R-006: experiments workflow exposes both versions (with group sum labels) AND individual runs
+  await user.selectOptions(screen.getByLabelText("Workflow"), "experiments");
+  expect((await screen.findAllByText(/sum across 2 runs/)).length).toBeGreaterThanOrEqual(2);
+  expect(screen.getByText(/independent of the Median\/p90 toggle/)).toBeTruthy();
+  await user.selectOptions(screen.getByLabelText("Baseline"), "3");
+  await user.selectOptions(screen.getByLabelText("Candidate"), "4");
+  expect(await screen.findByText(/No net change between/)).toBeTruthy();
+  expect(api.mock.calls.map(([u]) => u)).toContain("/api/compare?a=3&b=4&flow=experiments");
+
+  // R-001 + R-002: numeric workflow avoids colliding version "8" and renders mixed verdict accurately in EN + RU
+  await user.selectOptions(screen.getByLabelText("Workflow"), "numeric");
+  const mixedEn = await screen.findByText(/Mixed result for/);
+  expect(mixedEn.closest("[data-verdict]")?.getAttribute("data-verdict")).toBe("mixed");
+  expect(mixedEn.textContent).toContain("tokens decreased");
+  expect(mixedEn.textContent).toContain("cost increased");
+  expect(api.mock.calls.map(([u]) => u)).toContain("/api/compare?a=7&b=8&flow=numeric");
+
+  await user.click(screen.getByRole("button", { name: "Switch language" }));
+  const mixedRu = await screen.findByText(/Смешанный результат для/);
+  expect(mixedRu.textContent).toContain("токены снизились");
+  expect(mixedRu.textContent).toContain("стоимость выросла");
+  expect(mixedRu.textContent).not.toContain("экономит");
+});
+
+test("R-003/R-004/R-007/R-008: Drawer traps Tab with inert shell, skip-link keeps #compare, empty unused_tools schema_tax and StagePipeline scale", async () => {
+  const schemaRun: RunDetail = {
+    ...baseRun,
+    stages: {
+      plan: { ...baseMetrics, cost_usd: 0.3024, total_tokens: 85000, turns: 6 },
+      dev: { ...baseMetrics, cost_usd: 0.1512, total_tokens: 42000, turns: 4 },
+    },
+    findings: {
+      tool_output_explosion: [],
+      file_reread: [],
+      thrashing_loop: [],
+      schema_tax: [
+        {
+          session_id: 2,
+          input_percent: 44.7059,
+          unused_tools: [],
+          saved_tokens: 0,
+          saved_cost_usd: 0,
+          stage: "plan",
+          stages: ["plan"],
+          turns: 4,
+          preview: '{"name":"read_file"}',
+          category: "tool_schema",
+        },
+      ],
+    },
+  };
+  const run2 = { ...schemaRun, id: 2, run_ids: [2], version: "v2", label: "v2" };
+  const turn = makeTurn({ id: 16, session_id: 4, turn_index: 1, run_turn_number: 1 });
+
+  mockApi({
+    "/api/runs": [schemaRun, run2],
+    "/api/runs/1": schemaRun,
+    "/api/runs/1/timeline": { run_id: 1, turns: [turn] },
+    "/api/turns/16/cache-diff": makeDiff(turn),
+    "/api/compare?a=v1&b=v2&flow=kandev-mvp": {
+      flow: "kandev-mvp",
+      mode: "single",
+      a_ref: "v1",
+      b_ref: "v2",
+      a_run_ids: [1],
+      b_run_ids: [2],
+      a: baseMetrics,
+      b: baseMetrics,
+      delta: { ...baseMetrics, total_tokens: 0, cost_usd: 0, cache_hit_percent: 0, cache_busts_count: 0, turns: 0 },
+      stages: { plan: { a: baseMetrics, b: baseMetrics, delta: { ...baseMetrics, total_tokens: 0 } } },
+      flamegraphs: { a: baseRun.flamegraph, b: baseRun.flamegraph },
+      top_drivers: [],
+    },
+  });
+
+  const user = userEvent.setup();
+  render(<App />);
+
+  // R-007: schema_tax with empty unused_tools must NOT say "0 unused tool schemas"
+  expect(await screen.findByText("Tool schemas consume 44.7% of input")).toBeTruthy();
+  expect(screen.queryByText(/0 unused tool/)).toBeNull();
+  expect(screen.queryByText(/If fixed → saves 0/)).toBeNull();
+
+  // R-008: Stage Pipeline scales relative to max stage cost ($0.3024 -> 100%, $0.1512 -> 50%)
+  const planBtn = screen.getByRole("button", { name: /^Plan / });
+  const devBtn = screen.getByRole("button", { name: /^Dev / });
+  expect((planBtn.querySelector(".bar-fill") as HTMLElement).style.width).toBe("100%");
+  expect((devBtn.querySelector(".bar-fill") as HTMLElement).style.width).toBe("50%");
+
+  // R-003: Drawer sets inert on #app-shell and traps Tab & Shift+Tab inside dialog
+  const bar = document.querySelector('[data-turn-id="16"]') as HTMLElement;
+  await user.click(bar);
+  const dialog = await screen.findByRole("dialog");
+  const closeBtn = within(dialog).getByRole("button", { name: "Close turn details" });
+  const shell = document.getElementById("app-shell") as HTMLElement & { inert: boolean };
+  expect(shell.inert).toBe(true);
+  expect(document.activeElement).toBe(closeBtn);
+
+  await user.tab();
+  expect(dialog.contains(document.activeElement)).toBe(true);
+  await user.tab({ shift: true });
+  expect(dialog.contains(document.activeElement)).toBe(true);
+
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(shell.inert).toBe(false);
+
+  // R-004: Skip-link on #compare keeps #compare active and focuses #main-content
+  await user.click(screen.getByRole("button", { name: "Compare" }));
+  await screen.findByLabelText("Workflow");
+  expect(window.location.hash).toBe("#compare");
+  await user.click(screen.getByText("Skip to main content"));
+  expect(window.location.hash).toBe("#compare");
+  expect(document.activeElement?.id).toBe("main-content");
+  expect(screen.getByLabelText("Workflow")).toBeTruthy();
+});

@@ -25,6 +25,7 @@ import {
   type Lang,
   formatBustsCount,
   formatStagesCount,
+  formatTurnsWord,
   stageLabel,
 } from "../i18n";
 
@@ -86,7 +87,15 @@ export function ProfilerPage({ runId, lang }: Props) {
   const run = detailRes.data;
   const { metrics, budget_breakdown, waste_summary, culprits, findings } = run;
   const stageCount = orderedStages(Object.keys(run.stages)).length;
-  const isClean = waste_summary.tokens === 0 && metrics.cache_busts_count === 0;
+  const totalFindingsCount =
+    findings.tool_output_explosion.length +
+    findings.file_reread.length +
+    findings.thrashing_loop.length +
+    findings.schema_tax.length;
+  const isClean =
+    waste_summary.tokens === 0 &&
+    metrics.cache_busts_count === 0 &&
+    totalFindingsCount === 0;
 
   const wastePct =
     waste_summary.cost_usd !== null &&
@@ -117,7 +126,7 @@ export function ProfilerPage({ runId, lang }: Props) {
         {isClean ? (
           lang === "ru" ? (
             <>
-              За <b>{metrics.turns} ходов</b> прогон потратил{" "}
+              За <b>{metrics.turns} {formatTurnsWord(metrics.turns, lang)}</b> прогон потратил{" "}
               <b className="tabular">{fmtUsd(metrics.cost_usd)}</b> (
               {fmtTok(metrics.total_tokens)} {t.tokUnit}). Потерь от антипаттернов и слётов кэша
               не зафиксировано · попадания в кэш{" "}
@@ -125,7 +134,7 @@ export function ProfilerPage({ runId, lang }: Props) {
             </>
           ) : (
             <>
-              Across <b>{metrics.turns} turns</b>, this run spent{" "}
+              Across <b>{metrics.turns} {formatTurnsWord(metrics.turns, lang)}</b>, this run spent{" "}
               <b className="tabular">{fmtUsd(metrics.cost_usd)}</b> (
               {fmtTok(metrics.total_tokens)} {t.tokUnit}). No waste findings or confirmed cache
               busts detected · cache hit rate{" "}

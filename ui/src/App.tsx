@@ -33,7 +33,11 @@ export function App() {
   const t = COPY[lang];
 
   useEffect(() => {
-    const onHash = () => setScreen(readScreen());
+    const onHash = () => {
+      const h = window.location.hash;
+      if (h === "#compare") setScreen("compare");
+      else if (h === "#profiler" || h === "") setScreen("profiler");
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -84,8 +88,16 @@ export function App() {
   };
 
   return (
-    <div className="app viz-root">
-      <a className="skip-link visually-hidden" href="#main-content">
+    <div id="app-shell" className="app viz-root">
+      <a
+        className="skip-link visually-hidden"
+        href="#main-content"
+        onClick={(e) => {
+          e.preventDefault();
+          const main = document.getElementById("main-content");
+          main?.focus();
+        }}
+      >
         {t.skipToContent}
       </a>
 

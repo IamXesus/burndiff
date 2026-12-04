@@ -207,7 +207,10 @@ select.run-select {
   padding: 7px 10px;
   cursor: pointer;
   min-height: 34px;
+  min-width: 0;
   max-width: 100%;
+  text-overflow: ellipsis;
+  overflow: hidden;
 }
 
 .lang-toggle {
@@ -375,6 +378,14 @@ select.run-select {
 
 .tldr.good {
   border-left-color: var(--good);
+}
+
+.tldr.mixed {
+  border-left-color: var(--warning);
+}
+
+.tldr.neutral {
+  border-left-color: var(--baseline);
 }
 
 .tldr b,
@@ -992,6 +1003,7 @@ button.flame-stage-head:hover {
   align-items: center;
   margin-bottom: 14px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .selector-row .arrow {
@@ -1003,12 +1015,20 @@ button.flame-stage-head:hover {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .selector-group label {
   font-size: 12px;
   color: var(--text-muted);
   font-weight: 600;
+  flex: none;
+}
+
+.selector-group select.run-select {
+  min-width: 0;
+  max-width: min(100%, 340px);
 }
 
 .verdict-grid {
@@ -1286,9 +1306,24 @@ details.table-toggle[open] summary {
   }
 
   select.run-select {
-    flex: 1 1 160px;
+    flex: 1 1 0;
+    width: 0;
     min-width: 0;
+    max-width: 100%;
     margin-right: auto;
+  }
+
+  .selector-group {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .selector-group select.run-select {
+    flex: 1 1 0;
+    width: 0;
+    min-width: 0;
+    max-width: 100%;
+    margin-right: 0;
   }
 
   .kpi-value,

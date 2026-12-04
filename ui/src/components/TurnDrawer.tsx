@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef } from "react";
+import { useCallback, useEffect, useId, useRef } from "react";
+import { createPortal } from "react-dom";
 import { type TimelineTurn, type TurnCacheDiff, useResource } from "../api";
 import { fmtInt, fmtUsd } from "../format";
 import { COPY, type Lang, bustReasonLabel, stageLabel } from "../i18n";
@@ -7,6 +8,22 @@ interface Props {
   turn: TimelineTurn | null;
   onClose: () => void;
   lang: Lang;
+}
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+function setBackgroundInert(inert: boolean): void {
+  const shell = document.getElementById("app-shell") as
+    | (HTMLElement & { inert: boolean })
+    | null;
+  if (!shell) return;
+  shell.inert = inert;
+  if (inert) {
+    shell.setAttribute("aria-hidden", "true");
+  } else {
+    shell.removeAttribute("aria-hidden");
+  }
 }
 
 function diffLineClass(line: string): string {
@@ -21,24 +38,61 @@ function diffLineClass(line: string): string {
 export function TurnDrawer({ turn, onClose, lang }: Props) {
   const t = COPY[lang];
   const titleId = useId();
+  const drawerRef = useRef<HTMLElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const diffRes = useResource<TurnCacheDiff>(
     turn ? `/api/turns/${turn.id}/cache-diff` : null,
   );
 
+  const handleClose = useCallback(() => {
+    setBackgroundInert(false);
+    onClose();
+  }, [onClose]);
+
   useEffect(() => {
     if (!turn) return;
+    setBackgroundInert(true);
     closeBtnRef.current?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        handleClose();
+        return;
+      }
+      if (event.key === "Tab" && drawerRef.current) {
+        const focusables = Array.from(
+          drawerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null || el === closeBtnRef.current);
+
+        if (focusables.length === 0) {
+          event.preventDefault();
+          drawerRef.current.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+
+        if (!active || !drawerRef.current.contains(active)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
+
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [turn, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      setBackgroundInert(false);
+    };
+  }, [turn, handleClose]);
 
   if (!turn) return null;
 
@@ -72,22 +126,22 @@ export function TurnDrawer({ turn, onClose, lang }: Props) {
     subParts.push(`${fmtInt(latencyMs, lang)} ms`);
   }
 
-  const diffLines = diffText
-    ? diffText.replace(/\n$/, "").split("\n")
-    : [];
+  const diffLines = diffText ? diffText.replace(/\n$/, "").split("\n") : [];
 
-  return (
+  const overlay = (
     <>
       <div
         className="drawer-backdrop"
-        onClick={onClose}
+        onClick={handleClose}
         aria-hidden="true"
       />
       <aside
+        ref={drawerRef}
         className="drawer"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        tabIndex={-1}
         data-turn-id={turn.id}
       >
         <div className="drawer-head">
@@ -97,7 +151,7 @@ export function TurnDrawer({ turn, onClose, lang }: Props) {
             type="button"
             className="drawer-close"
             aria-label={t.drawerClose}
-            onClick={onClose}
+            onClick={handleClose}
           >
             ✕
           </button>
@@ -233,4 +287,6 @@ export function TurnDrawer({ turn, onClose, lang }: Props) {
       </aside>
     </>
   );
+
+  return createPortal(overlay, document.body);
 }
