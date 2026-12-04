@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from .analysis.cache_diff import PreviousCall, analyze_cache
-from .analysis.pricing import cost_usd
+from .analysis.pricing import PricingCatalog, cost_usd, load_pricing
 from .ir.models import Session, Turn, Usage
 from .ir.repo import Repository
 from .ir.scrub import content_text, scrub
@@ -195,6 +195,7 @@ def _capture(
     session_id: str,
     provider: str,
     samples: list[Sample],
+    catalog: PricingCatalog,
 ) -> None:
     model = "claude-sonnet-4" if provider == "anthropic" else "gemini-2.5-flash"
     previous = None
@@ -213,10 +214,10 @@ def _capture(
             is_compaction=sample.compacted,
             req_blob_id=repo.store_blob(request),
             meta={"tags": tags},
-            cost_usd=cost_usd(model, sample.usage),
+            cost_usd=cost_usd(model, sample.usage, catalog=catalog),
         )
         if previous is not None:
-            analyze_cache(turn, previous, request)
+            analyze_cache(turn, previous, request, catalog=catalog)
         previous = PreviousCall(sample.usage, timestamp, request, 300, sample.compacted)
         turns.append(turn)
     repo.write_turns(run_id, turns)
@@ -224,6 +225,7 @@ def _capture(
 
 def seed_demo(repo: Repository) -> dict[str, int]:
     runs = {}
+    catalog = load_pricing()
     with repo.conn:
         repo.conn.execute("BEGIN IMMEDIATE")
         for version, build in (("v1", _original), ("v2", _improved)):
@@ -236,6 +238,8 @@ def seed_demo(repo: Repository) -> dict[str, int]:
                 (content_text({"tags": {"flow": FLOW, "ver": version}}), run_id),
             )
             for stage, session_id, provider, samples in build():
-                _capture(repo, run_id, version, stage, session_id, provider, samples)
+                _capture(
+                    repo, run_id, version, stage, session_id, provider, samples, catalog
+                )
             repo.complete_run(run_id, 0)
     return runs

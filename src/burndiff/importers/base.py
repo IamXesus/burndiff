@@ -3,16 +3,17 @@
 import hashlib
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 from burndiff.analysis.cache_diff import PreviousCall, analyze_cache
-from burndiff.analysis.pricing import cost_usd
+from burndiff.analysis.pricing import cost_usd, load_pricing
 from burndiff.ir.models import Block, Usage
 from burndiff.ir.repo import Repository
+from burndiff.ir.scrub import content_text, scrub
 from burndiff.ir.tokens import count_tokens
 
 
@@ -29,6 +30,7 @@ class ImportResult:
     source: Format
     warnings: int
     already_imported: bool = False
+    tags_updated: bool = False
 
 
 class ImportError(ValueError):
@@ -150,8 +152,16 @@ def import_file(
     source: Format = Format.AUTO,
     *,
     prefer_full: bool = False,
+    tags: Mapping[str, str] | None = None,
 ) -> ImportResult:
     from . import antigravity, claude_code, codex
+
+    cleaned = {}
+    for name, value in (tags or {}).items():
+        if not value.strip():
+            raise ImportError(f"--{name} must not be empty.")
+        cleaned[name] = value.strip()
+    cleaned = cast(dict[str, str], scrub(cleaned))
 
     if prefer_full and source in (Format.AUTO, Format.ANTIGRAVITY):
         sibling = path.with_name("transcript_full.jsonl")
@@ -166,12 +176,18 @@ def import_file(
         before = os.fstat(stream.fileno())
         source, digest, modern_totals = _fingerprint(stream, source)
         _check_unchanged(stream, before)
-        run = repo.upsert_run(source.value, digest, path.name)
+        run = repo.upsert_run(source.value, digest, cleaned.get("run") or path.name)
         if run["completed_at"] is not None:
+            updated = _update_tags(repo, run["id"], cleaned) if cleaned else False
             return ImportResult(
-                run["id"], source, run["warning_count"], already_imported=True
+                run["id"],
+                source,
+                run["warning_count"],
+                already_imported=True,
+                tags_updated=updated,
             )
 
+        catalog = load_pricing()
         stream.seek(0)
         records = JsonlRecords(stream)
         batch = []
@@ -185,11 +201,14 @@ def import_file(
         for turn in turns:
             assert turn.usage is not None
             turn.cost_usd = cost_usd(
-                turn.model, turn.usage, (turn.meta or {}).get("cache_write_1h_tokens", 0)
+                turn.model,
+                turn.usage,
+                (turn.meta or {}).get("cache_write_1h_tokens", 0),
+                catalog,
             )
             key = (turn.session.source_session_id, turn.session.is_sidechain)
             if previous := previous_calls.get(key):
-                analyze_cache(turn, previous)
+                analyze_cache(turn, previous, catalog=catalog)
             previous_calls[key] = PreviousCall(
                 turn.usage, turn.timestamp, is_compaction=turn.is_compaction
             )
@@ -202,8 +221,31 @@ def import_file(
         _check_unchanged(stream, before)
         if batch:
             repo.write_turns(run["id"], batch)
+        if cleaned:
+            _update_tags(repo, run["id"], cleaned)
         repo.complete_run(run["id"], records.warnings)
         return ImportResult(run["id"], source, records.warnings)
+
+
+def _update_tags(repo: Repository, run_id: int, tags: dict[str, str]) -> bool:
+    with repo.conn:
+        patched = content_text({"tags": tags})
+        label = tags.get("run")
+        return (
+            repo.conn.execute(
+                """
+            UPDATE runs
+            SET meta_json = json_patch(COALESCE(meta_json, '{}'), ?),
+                label = COALESCE(?, label)
+            WHERE id = ? AND (
+                meta_json IS NOT json_patch(COALESCE(meta_json, '{}'), ?)
+                OR label IS NOT COALESCE(?, label)
+            )
+            """,
+                (patched, label, run_id, patched, label),
+            ).rowcount
+            != 0
+        )
 
 
 def _check_unchanged(stream: BinaryIO, before: os.stat_result) -> None:

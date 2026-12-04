@@ -5,7 +5,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import asdict
 from itertools import groupby
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated
 
 import typer
@@ -15,6 +15,7 @@ from rich.table import Column, Table
 from rich.text import Text
 from rich.tree import Tree
 
+from . import __version__
 from .analysis.compare import Metrics, summarize
 from .analysis.compare import compare as compare_runs
 from .analysis.detectors import (
@@ -50,8 +51,20 @@ NoOpenOption = Annotated[
 ]
 
 
+def _show_version(value: bool) -> None:
+    if value:
+        typer.echo(__version__)
+        raise typer.Exit()
+
+
 @app.callback()
-def options(ctx: typer.Context, db: GlobalDatabaseOption = None) -> None:
+def options(
+    ctx: typer.Context,
+    db: GlobalDatabaseOption = None,
+    version: Annotated[
+        bool, typer.Option("--version", "-V", is_eager=True, callback=_show_version)
+    ] = False,
+) -> None:
     """Capture, import and inspect local agent traces."""
     ctx.obj = db or DEFAULT_DB
 
@@ -68,9 +81,26 @@ def import_command(
         ),
     ] = False,
     db: DatabaseOption = None,
+    flow: Annotated[str | None, typer.Option("--flow")] = None,
+    ver: Annotated[str | None, typer.Option("--ver")] = None,
+    stage: Annotated[str | None, typer.Option("--stage")] = None,
+    run: Annotated[str | None, typer.Option("--run")] = None,
 ) -> None:
     """Import one JSONL transcript."""
     try:
+        tags = {
+            key: value
+            for key, value in (
+                ("flow", flow),
+                ("ver", ver),
+                ("stage", stage),
+                ("run", run),
+            )
+            if value is not None
+        }
+        for key, value in tags.items():
+            if not value.strip():
+                raise ImportError(f"--{key} must not be empty.")
         # Open the input before creating a database for an invalid path.
         if not path.is_file() and not (
             prefer_full
@@ -83,7 +113,7 @@ def import_command(
             )
         with closing(connect(db or ctx.obj)) as conn:
             result = import_file(
-                Repository(conn), path, source, prefer_full=prefer_full
+                Repository(conn), path, source, prefer_full=prefer_full, tags=tags
             )
     except ImportError as exc:
         _fail(str(exc))
@@ -93,6 +123,8 @@ def import_command(
         _fail("Could not write the SQLite database.")
     action = "Already imported" if result.already_imported else "Imported"
     console.print(Text(f"{action} run {result.run_id} ({result.source.value})."))
+    if result.tags_updated:
+        console.print("Updated run tags.")
     if result.warnings:
         error_console.print(Text(f"Skipped {result.warnings} malformed JSONL line(s)."))
 
@@ -124,6 +156,10 @@ def runs(ctx: typer.Context, db: DatabaseOption = None) -> None:
     """List captured runs and their token totals."""
     try:
         with closing(connect(db or ctx.obj)) as conn:
+            conn.execute("BEGIN")
+            workflows = {
+                run_id: run for run in workflow_runs(conn) for run_id in run.run_ids
+            }
             rows = conn.execute(
                 """
                 SELECT r.id, r.source, r.label, COUNT(DISTINCT s.id) AS sessions,
@@ -145,6 +181,8 @@ def runs(ctx: typer.Context, db: DatabaseOption = None) -> None:
         "Run",
         Column("Format", no_wrap=True),
         "Transcript",
+        "Flow",
+        "Ver",
         "Sessions",
         "Calls",
         "Input",
@@ -154,7 +192,9 @@ def runs(ctx: typer.Context, db: DatabaseOption = None) -> None:
         collapse_padding=True,
     )
     for row in rows:
-        table.add_row(*(Text(str(value)) for value in row))
+        workflow = workflows[row["id"]]
+        values = (*row[:3], workflow.flow or "—", workflow.version or "—", *row[3:])
+        table.add_row(*(Text(str(value)) for value in values))
     console.print(table)
 
 
@@ -259,15 +299,80 @@ def _metric_table(title: str, *columns: tuple[str, dict]) -> Table:
     return table
 
 
-def _flame_tree(node: FlameNode) -> Tree:
-    tree = Tree(
-        Text(
-            f"{node.name} · {node.direct_tokens:,} direct · "
-            f"{node.quadratic_tokens:,} quadratic · ${_value(node.quadratic_cost_usd)}"
-        )
+def _usd(value: float | None) -> str:
+    if value is None:
+        return "—"
+    return "$0.00" if value == 0 else "$" + _value(value)
+
+
+def _flame_label(name: str, node: FlameNode) -> Text:
+    cost = node.quadratic_cost_usd if node.cost_known else None
+    return Text(
+        f"{name} · {node.direct_tokens:,} direct · "
+        f"{node.quadratic_tokens:,} quadratic · {_usd(cost)}"
     )
-    for child in node.children.values():
-        tree.add(_flame_tree(child))
+
+
+def _path_prefix(paths: set[str]) -> tuple[str | None, dict[str, str]]:
+    normalized = {
+        path: PurePosixPath(path.replace("\\", "/"))
+        for path in paths
+        if "/" in path or "\\" in path
+    }
+    qualified = {
+        path: value
+        for path, value in normalized.items()
+        if len(value.parts) - bool(value.anchor) >= 2
+    }
+    if len(set(qualified.values())) < 2:
+        return None, {}
+    first = next(iter(qualified.values()))
+    prefix = next(
+        (
+            parent
+            for parent in first.parents
+            if all(path.is_relative_to(parent) for path in qualified.values())
+        ),
+        None,
+    )
+    if prefix is None:
+        return None, {}
+    depth = len(prefix.parts) - bool(prefix.anchor)
+    if prefix.parts and prefix.parts[0].endswith(":"):
+        depth -= 1
+    if depth < 2:
+        return None, {}
+    return str(prefix), {
+        path: str(value.relative_to(prefix)) for path, value in qualified.items()
+    }
+
+
+def _flame_tree(run: RunBurn, top: int | None) -> Tree:
+    root = run.flamegraph
+    leaves = sorted(
+        (
+            (stage.name, category.name, leaf)
+            for stage in root.children.values()
+            for category in stage.children.values()
+            for leaf in category.children.values()
+        ),
+        key=lambda leaf: (-leaf[2].quadratic_tokens, leaf[0], leaf[1], leaf[2].name),
+    )
+    targets = {
+        block.target_path
+        for session in run.sessions
+        for block in session.blocks
+        if block.target_path
+    }
+    prefix, short = _path_prefix(targets)
+    if prefix is not None:
+        console.print(Text(f"Path prefix: {prefix}"))
+    tree = Tree(_flame_label(root.name, root))
+    for stage, category, leaf in leaves[:top]:
+        name = " → ".join((stage, category, short.get(leaf.name, leaf.name)))
+        tree.add(_flame_label(name, leaf))
+    if top is not None and len(leaves) > top:
+        tree.add(Text(f"… +{len(leaves) - top} more"))
     return tree
 
 
@@ -279,9 +384,10 @@ def _findings(run: RunBurn) -> None:
         table.add_row(
             "tool_output_explosion",
             Text(
-                f"{location} · {block.quadratic_tokens:,} tok · ${_value(block.quadratic_cost_usd)}"
+                f"{location} · {block.quadratic_tokens:,} tok · "
+                f"{_usd(block.quadratic_cost_usd if block.cost_known else None)}"
                 f" · {block.session_percent:.1f}% of session / {block.run_percent:.1f}% of run"
-                f" · save {finding.saved_tokens:,} tok / ${_value(finding.saved_cost_usd)}\n{block.preview}"
+                f" · save {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}\n{block.preview}"
             ),
         )
     for finding in file_reread(run):
@@ -298,6 +404,7 @@ def _findings(run: RunBurn) -> None:
                         finding.target_path,
                         f"{finding.count} reads",
                         *flags,
+                        f"save {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}",
                     ]
                 )
             ),
@@ -306,7 +413,10 @@ def _findings(run: RunBurn) -> None:
         reason = "repeated arguments" if finding.repeated_args else "consecutive errors"
         table.add_row(
             "thrashing_loop",
-            Text(f"{finding.tool_name} · {len(finding.calls)} · {reason}"),
+            Text(
+                f"{finding.tool_name} · {len(finding.calls)} · {reason}"
+                f" · save {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}"
+            ),
         )
     for finding in schema_tax(run):
         unused = ", ".join(finding.unused_tools) or "—"
@@ -314,6 +424,7 @@ def _findings(run: RunBurn) -> None:
             "schema_tax",
             Text(
                 f"session {finding.session_id} · {finding.input_percent:.2f}% · unused {unused}"
+                f" · save {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}"
             ),
         )
     if table.row_count:
@@ -325,6 +436,8 @@ def report(
     ctx: typer.Context,
     run_id: Annotated[int, typer.Argument(min=1)],
     db: DatabaseOption = None,
+    top: Annotated[int, typer.Option("--top", min=1)] = 15,
+    all_blocks: Annotated[bool, typer.Option("--all")] = False,
 ) -> None:
     """Show quadratic attribution, waste findings and confirmed cache busts."""
     try:
@@ -342,7 +455,7 @@ def report(
     console.print(
         _metric_table(f"Run {run.id} · {run.label}", ("Total", asdict(metrics)))
     )
-    console.print(_flame_tree(burn.flamegraph))
+    console.print(_flame_tree(burn, None if all_blocks else top))
     _findings(burn)
     if metrics.cache_busts_count:
         table = Table(
@@ -357,7 +470,7 @@ def report(
                         Text(turn["cache_bust_reason"] or "—"),
                         Text(turn["cache_bust_jsonpath"] or "префикс недоступен"),
                         _value(turn["cache_bust_wasted_tokens"]),
-                        _value(turn["cache_bust_cost_usd"]),
+                        _usd(turn["cache_bust_cost_usd"]),
                     )
         console.print(table)
 

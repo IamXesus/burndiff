@@ -14,7 +14,7 @@ from burndiff.analysis.cache_diff import (
     lineage_hashes,
     messages,
 )
-from burndiff.analysis.pricing import cost_usd
+from burndiff.analysis.pricing import PricingCatalog, cost_usd, load_pricing
 from burndiff.ir.db import connect
 from burndiff.ir.models import Block, Session, Turn, Usage
 from burndiff.ir.repo import Repository
@@ -80,6 +80,7 @@ def _store(
     request: dict | None,
     response_id: str | None,
     hashes: list[str],
+    catalog: PricingCatalog | None = None,
 ) -> None:
     scope = {k: v for k, v in tags.items() if k != "session"}
     explicit = "tag:" + _digest(tags["session"]) if "session" in tags else None
@@ -127,6 +128,7 @@ def _store(
                     bool(previous["is_compaction"]),
                 ),
                 request,
+                catalog=catalog,
             )
         elif explicit:
             turn.session = Session(explicit, started_at=turn.timestamp)
@@ -193,6 +195,7 @@ def ingest(
             blocks.append(Block("request", history[-1]))
     if response:
         blocks.append(Block("response", clean(response, secrets), role="assistant"))
+    catalog = load_pricing()
     turn = Turn(
         Session(str(uuid4()), started_at=timestamp.isoformat()),
         0,
@@ -208,7 +211,7 @@ def ingest(
         usage=usage,
         blocks=blocks,
         meta=meta,
-        cost_usd=cost_usd(model, usage, meta.get("cache_write_1h_tokens", 0)),
+        cost_usd=cost_usd(model, usage, meta.get("cache_write_1h_tokens", 0), catalog),
     )
     previous_response_id = (request or {}).get("previous_response_id")
     with closing(connect(db)) as conn:
@@ -221,4 +224,5 @@ def ingest(
             if provider == "openai_responses" and isinstance(previous_response_id, str)
             else None,
             hashes,
+            catalog,
         )

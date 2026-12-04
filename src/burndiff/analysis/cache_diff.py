@@ -9,7 +9,7 @@ from datetime import datetime
 from burndiff.ir.models import Turn, Usage
 from burndiff.ir.scrub import content_text
 
-from .pricing import wasted_usd
+from .pricing import PricingCatalog, wasted_usd
 
 MESSAGE_KEYS = {
     "openai_chat": "messages",
@@ -188,7 +188,11 @@ def _structural(
 
 
 def analyze_cache(
-    turn: Turn, previous: PreviousCall, request: dict | None = None
+    turn: Turn,
+    previous: PreviousCall,
+    request: dict | None = None,
+    *,
+    catalog: PricingCatalog | None = None,
 ) -> None:
     usage = turn.usage
     assert usage is not None
@@ -224,5 +228,5 @@ def analyze_cache(
     turn.cache_bust_diff = diff
     turn.cache_bust_wasted_tokens = baseline - usage.cached_read_tokens
     turn.cache_bust_cost_usd = wasted_usd(
-        turn.model, usage, turn.cache_bust_wasted_tokens
+        turn.model, usage, turn.cache_bust_wasted_tokens, catalog
     )

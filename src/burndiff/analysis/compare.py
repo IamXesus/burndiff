@@ -7,6 +7,7 @@ from math import floor
 from statistics import median
 
 from .detectors import file_reread
+from .pricing import load_pricing
 from .quadratic import (
     TOOL_OUTPUTS,
     FlameNode,
@@ -25,15 +26,17 @@ class Metrics:
     uncached_tokens: int = 0
     cache_write_tokens: int = 0
     output_tokens: int = 0
-    cost_usd: float | None = 0
+    cost_usd: float | None = 0.0
     cache_hit_percent: float = 0
     quadratic_tool_tokens: int = 0
     quadratic_tool_waste_tokens: int = 0
     turns: int = 0
     re_reads: int = 0
     cache_busts_count: int = 0
+    cache_bust_wasted_tokens: int = 0
+    cache_bust_cost_usd: float | None = 0.0
 
-    def add_turn(self, turn: sqlite3.Row) -> None:
+    def add_turn(self, turn: dict) -> None:
         self.turns += 1
         self.input_tokens += turn["input_tokens"]
         self.output_tokens += turn["output_tokens"]
@@ -46,7 +49,16 @@ class Metrics:
         self.cache_hit_percent = (
             100 * self.cached_tokens / self.input_tokens if self.input_tokens else 0
         )
-        self.cache_busts_count += turn["cache_bust_confirmed"] == 1
+        if turn["cache_bust_confirmed"] == 1:
+            self.cache_busts_count += 1
+            self.cache_bust_wasted_tokens += turn["cache_bust_wasted_tokens"] or 0
+            if (
+                self.cache_bust_cost_usd is not None
+                and turn["cache_bust_cost_usd"] is not None
+            ):
+                self.cache_bust_cost_usd += turn["cache_bust_cost_usd"]
+            else:
+                self.cache_bust_cost_usd = None
         if self.cost_usd is not None and turn["cost_usd"] is not None:
             self.cost_usd += turn["cost_usd"]
         else:
@@ -56,12 +68,10 @@ class Metrics:
 def summarize(run: RunBurn) -> tuple[Metrics, dict[str, Metrics]]:
     total = Metrics()
     stages: defaultdict[str, Metrics] = defaultdict(Metrics)
-    turn_order = {}
     for session in run.sessions:
         for turn in session.turns:
             total.add_turn(turn)
             stages[turn["stage"]].add_turn(turn)
-            turn_order[session.id, turn["turn_index"]] = turn["id"]
         for block in session.blocks:
             if block.kind in TOOL_OUTPUTS:
                 waste = block.quadratic_tokens - block.direct_tokens
@@ -70,11 +80,7 @@ def summarize(run: RunBurn) -> tuple[Metrics, dict[str, Metrics]]:
                     metrics.quadratic_tool_waste_tokens += waste
 
     for finding in file_reread(run):
-        reads = sorted(
-            finding.reads,
-            key=lambda read: turn_order[read.session_id, read.first_seen_turn],
-        )
-        for read in reads[1:]:
+        for read in finding.reads[1:]:
             stages[read.stage].re_reads += 1
             total.re_reads += 1
     return total, dict(stages)
@@ -168,13 +174,17 @@ def _nodes(root: FlameNode, path: tuple[str, ...] = ()):
         yield from _nodes(child, key)
 
 
-def _top_deltas(left: list[RunBurn], right: list[RunBurn]) -> list[dict]:
+def _top_deltas(
+    left: list[RunBurn], right: list[RunBurn], *, leaf_only: bool = False
+) -> list[dict]:
     a = [dict(_nodes(run.flamegraph)) for run in left]
     b = [dict(_nodes(run.flamegraph)) for run in right]
     paths = {path for sample in a + b for path in sample}
     empty = FlameNode("")
     deltas = []
     for path in paths:
+        if leaf_only and len(path) != 3:
+            continue
         before = [sample.get(path, empty) for sample in a]
         after = [sample.get(path, empty) for sample in b]
         tokens = median(node.quadratic_tokens for node in after) - median(
@@ -187,19 +197,30 @@ def _top_deltas(left: list[RunBurn], right: list[RunBurn]) -> list[dict]:
             node.quadratic_cost_usd for node in before
         )
         if tokens or direct or usd:
-            deltas.append(
-                {
-                    "path": path,
-                    "direct_tokens": direct,
-                    "quadratic_tokens": tokens,
-                    "quadratic_cost_usd": usd,
-                }
-            )
+            delta = {
+                "path": path,
+                "direct_tokens": direct,
+                "quadratic_tokens": tokens,
+                "quadratic_cost_usd": usd,
+            }
+            if leaf_only:
+                stage, category, name = path
+                if category == "msg" and name == "system":
+                    category = "system"
+                delta.update(
+                    path=(stage, category, name),
+                    stage=stage,
+                    category=category,
+                    name=name,
+                )
+                if not all(node.cost_known for node in (*before, *after)):
+                    delta["quadratic_cost_usd"] = None
+            deltas.append(delta)
     return sorted(
         deltas,
         key=lambda node: (
             -abs(node["quadratic_tokens"]),
-            -abs(node["quadratic_cost_usd"]),
+            -abs(node["quadratic_cost_usd"] or 0),
             node["path"],
         ),
     )[:10]
@@ -216,6 +237,7 @@ def _sum_flamegraphs(nodes: list[FlameNode], name: str) -> FlameNode:
         quadratic_tokens=sum(node.quadratic_tokens for node in nodes),
         quadratic_cost_usd=sum(node.quadratic_cost_usd for node in nodes),
         children={key: _sum_flamegraphs(group, key) for key, group in children.items()},
+        cost_known=all(node.cost_known for node in nodes),
     )
 
 
@@ -228,7 +250,11 @@ def compare(
     include_flamegraphs: bool = False,
 ) -> dict:
     flow, a_runs, b_runs = _select(workflow_runs(conn), a_ref, b_ref, flow)
-    reports = {run.id: analyze_run(conn, run) for run in (*a_runs, *b_runs)}
+    catalog = load_pricing()
+    reports = {
+        run.id: analyze_run(conn, run, catalog)
+        for run in {run.id: run for run in (*a_runs, *b_runs)}.values()
+    }
     left, right = ([reports[run.id] for run in group] for group in (a_runs, b_runs))
     a_metrics, a_stages = zip(*(summarize(run) for run in left), strict=True)
     b_metrics, b_stages = zip(*(summarize(run) for run in right), strict=True)
@@ -252,6 +278,7 @@ def compare(
             for stage in stages
         },
         "flamegraph_deltas": _top_deltas(left, right),
+        "top_drivers": _top_deltas(left, right, leaf_only=True),
     }
     if include_flamegraphs:
         result["flamegraphs"] = {
