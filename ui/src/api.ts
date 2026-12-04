@@ -236,14 +236,14 @@ export type Resource<T> =
   | { status: "ready"; data: T }
   | { status: "error"; message: string };
 
-export function useResource<T>(path: string | null): Resource<T> {
-  const [result, setResult] = useState<{ path: string; resource: Resource<T> }>();
+export function useResource<T>(path: string | null, revision = 0): Resource<T> {
+  const [result, setResult] = useState<{ path: string; revision: number; resource: Resource<T> }>();
 
   useEffect(() => {
     if (path === null) return;
     const controller = new AbortController();
     const update = (resource: Resource<T>) => {
-      if (!controller.signal.aborted) setResult({ path, resource });
+      if (!controller.signal.aborted) setResult({ path, revision, resource });
     };
 
     async function load(url: string) {
@@ -268,7 +268,103 @@ export function useResource<T>(path: string | null): Resource<T> {
 
     void load(path);
     return () => controller.abort();
-  }, [path]);
+  }, [path, revision]);
 
-  return result && result.path === path ? result.resource : { status: "loading" };
+  return result && result.path === path && result.revision === revision ? result.resource : { status: "loading" };
+}
+
+export interface Filters {
+  source: string;
+  model: string;
+  period: "24h" | "7d" | "30d" | "all";
+  hideNoise: boolean;
+}
+
+export function filterQuery(filters: Filters, search = ""): string {
+  const params = new URLSearchParams({
+    period: filters.period,
+    hide_noise: String(filters.hideNoise),
+  });
+  if (filters.source) params.set("source", filters.source);
+  if (filters.model) params.set("model", filters.model);
+  if (search.trim()) params.set("q", search.trim());
+  return params.toString();
+}
+
+export interface UsageSummary extends Omit<BudgetBreakdown, "bust_budget_cost_usd"> {
+  cost_usd: number | null;
+  cost_partial: boolean;
+  unpriced_turns: number;
+  turns: number;
+  sessions_count: number;
+  total_tokens: number;
+  cache_hit_percent: number;
+  cache_busts_count: number;
+  cache_bust_wasted_tokens: number;
+}
+
+export interface RunSummary extends Run, UsageSummary {
+  sources: string[];
+  models: string[];
+  stages: string[];
+  run_kind: string | null;
+  kandev_task_id: string | null;
+  is_single_turn: boolean;
+  started_at: string | null;
+  last_turn_at: string | null;
+  waste_tokens?: number;
+}
+
+export interface Overview {
+  totals: UsageSummary & { runs: number };
+  timeseries: (UsageSummary & { timestamp: string })[];
+  top_runs: RunSummary[];
+  problem_runs: RunSummary[];
+  facets: { sources: string[]; models: string[] };
+  waste_summary: WasteSummary & { cost_partial: boolean; unpriced_turns: number };
+}
+
+export interface TraceNode {
+  id: string;
+  type: "task" | "stage" | "session" | "turn" | "op";
+  label: string;
+  children: TraceNode[];
+  source?: string;
+  model?: string | null;
+  stage?: string;
+  kind?: string;
+  preview?: string;
+  context_id?: string | null;
+  timestamp?: string | null;
+  duration_ms?: number | null;
+  offset_ms?: number;
+  turn_id?: number;
+  total_tokens?: number;
+  direct_tokens?: number | null;
+  turns?: number;
+  cost_usd?: number | null;
+  cost_partial?: boolean;
+  cache_bust?: boolean;
+  waste?: boolean;
+  is_error?: boolean;
+  is_compaction?: boolean;
+  from_exec?: boolean;
+}
+
+export interface Trace extends Run {
+  sources: string[];
+  root: TraceNode;
+  flamegraph: FlameNode;
+  findings: Findings;
+  culprits: Culprit[];
+  waste_summary: Overview["waste_summary"];
+}
+
+export interface TurnDetail {
+  overview: Omit<TurnCacheDiff, "cache_bust_jsonpath" | "cache_bust_diff"> & {
+    source: string;
+    context_id: string | null;
+  };
+  blocks: (TraceNode & { truncated: boolean })[];
+  cache_diff: { json_path: string | null; unified_diff: string | null };
 }

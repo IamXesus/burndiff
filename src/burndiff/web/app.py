@@ -17,10 +17,10 @@ from .api import router
 STATIC = Path(__file__).with_name("static")
 
 
-def create_app(db: Path) -> FastAPI:
+def create_app(db: Path, *, ingest_token: str | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        # Initialize an empty database once. Requests only open read connections.
+        # Initialize an empty database before serving read snapshots.
         with closing(connect(db)):
             pass
         yield
@@ -28,6 +28,10 @@ def create_app(db: Path) -> FastAPI:
     app = FastAPI(title="burndiff", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.db = db
     app.include_router(router)
+    if ingest_token:
+        from .ingest import ingest_router
+
+        app.include_router(ingest_router(db, ingest_token))
 
     index = STATIC / "index.html"
     if (STATIC / "assets").is_dir():
@@ -48,7 +52,14 @@ def create_app(db: Path) -> FastAPI:
     return app
 
 
-def serve(db: Path, host: str, port: int, *, open_browser: bool) -> None:
+def serve(
+    db: Path,
+    host: str,
+    port: int,
+    *,
+    open_browser: bool,
+    ingest_token: str | None = None,
+) -> None:
     browser_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
     authority = f"[{browser_host}]" if ":" in browser_host else browser_host
 
@@ -62,4 +73,6 @@ def serve(db: Path, host: str, port: int, *, open_browser: bool) -> None:
                     daemon=True,
                 ).start()
 
-    UIServer(uvicorn.Config(create_app(db), host=host, port=port)).run()
+    UIServer(
+        uvicorn.Config(create_app(db, ingest_token=ingest_token), host=host, port=port)
+    ).run()

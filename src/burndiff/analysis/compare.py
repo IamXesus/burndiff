@@ -7,7 +7,7 @@ from math import floor
 from statistics import median
 
 from .detectors import file_reread
-from .pricing import load_pricing
+from .pricing import CostAccumulator, load_pricing
 from .quadratic import (
     TOOL_OUTPUTS,
     FlameNode,
@@ -19,25 +19,23 @@ from .quadratic import (
 
 
 @dataclass
-class Metrics:
+class Metrics(CostAccumulator):
     total_tokens: int = 0
     input_tokens: int = 0
     cached_tokens: int = 0
     uncached_tokens: int = 0
     cache_write_tokens: int = 0
     output_tokens: int = 0
-    cost_usd: float | None = 0.0
     cache_hit_percent: float = 0
     quadratic_tool_tokens: int = 0
     quadratic_tool_waste_tokens: int = 0
-    turns: int = 0
     re_reads: int = 0
     cache_busts_count: int = 0
     cache_bust_wasted_tokens: int = 0
     cache_bust_cost_usd: float | None = 0.0
 
     def add_turn(self, turn: dict) -> None:
-        self.turns += 1
+        self.add_cost(turn["cost_usd"])
         self.input_tokens += turn["input_tokens"]
         self.output_tokens += turn["output_tokens"]
         self.total_tokens = self.input_tokens + self.output_tokens
@@ -59,10 +57,6 @@ class Metrics:
                 self.cache_bust_cost_usd += turn["cache_bust_cost_usd"]
             else:
                 self.cache_bust_cost_usd = None
-        if self.cost_usd is not None and turn["cost_usd"] is not None:
-            self.cost_usd += turn["cost_usd"]
-        else:
-            self.cost_usd = None
 
 
 def summarize(run: RunBurn) -> tuple[Metrics, dict[str, Metrics]]:

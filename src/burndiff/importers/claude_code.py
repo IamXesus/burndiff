@@ -10,7 +10,7 @@ https://code.claude.com/docs/en/agent-sdk/cost-tracking
 """
 
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from burndiff.ir.models import Block, Session, Turn, Usage
 
@@ -78,9 +78,19 @@ def _blocks(content: object, role: str, state: SessionState) -> Iterator[Block]:
             )
 
 
-def read_turns(records: Iterable[dict]) -> Iterator[Turn]:
+def read_turns(records: Iterable[dict | None]) -> Iterator[Turn | None]:
     states: dict[tuple[str, bool], SessionState] = {}
     for record in records:
+        if record is None:
+            for state in states.values():
+                if (current := state.current) is not None:
+                    yield replace(
+                        current,
+                        blocks=list(current.blocks),
+                        usage=current.usage or estimated_usage(current.blocks),
+                    )
+            yield None
+            continue
         if not matches(record):
             continue
         sidechain = record.get("isSidechain") is True

@@ -146,12 +146,13 @@ def test_codex_two_responses_one_task_turn_with_mirrored_usage(repo):
         repo,
         """
         SELECT source_turn_id, input_tokens, cached_read_tokens, output_tokens,
-               json_extract(meta_json, '$.turn_id'), is_compaction
+               json_extract(meta_json, '$.turn_id'), is_compaction,
+               json_extract(meta_json, '$.provider_response_id')
         FROM turns ORDER BY turn_index
     """,
     ) == [
-        ("resp_1", 22003, 0, 160, "t1", 0),
-        ("resp_2", 24761, 22144, 54, "t1", 1),
+        ("resp_1", 22003, 0, 160, "t1", 0, "resp_1"),
+        ("resp_2", 24761, 22144, 54, "t1", 1, "resp_2"),
     ]
     blocks = _rows(
         repo,
@@ -292,3 +293,114 @@ def test_import_recovers_after_committing_one_batch(repo, tmp_path, monkeypatch)
         repo, "SELECT turn_index, input_tokens FROM turns ORDER BY turn_index"
     ) == [(n, n) for n in range(18)]
     assert _rows(repo, "SELECT COUNT(*) FROM sessions") == [(1,)]
+
+
+def test_importers_group_kandev_transcripts_by_task_id(repo, tmp_path):
+    from burndiff.analysis.quadratic import workflow_runs
+
+    task = (
+        "Kandev Task ID: task-1\n</kandev-system>\n[WORK — EXECUTE]\nЗаголовок задачи"
+    )
+    records = {
+        Format.CODEX: [
+            {
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": task},
+            }
+        ],
+        Format.ANTIGRAVITY: [{"type": "USER_INPUT", "text": task}],
+        Format.CLAUDE: [
+            {
+                "type": "user",
+                "sessionId": "claude-demo",
+                "message": {"role": "user", "content": task},
+            }
+        ],
+    }
+    run_ids = []
+    for source, prefix in records.items():
+        fixture = FIXTURES / f"{source.value}_sample.jsonl"
+        path = tmp_path / fixture.name
+        path.write_text(
+            "".join(json.dumps(record) + "\n" for record in prefix)
+            + fixture.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        run_ids.append(import_file(repo, path, source).run_id)
+    [run] = workflow_runs(repo.conn)
+    assert run.run_ids == tuple(run_ids)
+    assert run.label == "Заголовок задачи"
+    assert run.run_kind == "kandev"
+    assert run.sources == ("antigravity", "claude", "codex")
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_antigravity_compact_or_full_args_identity_and_tags(repo, tmp_path, compact):
+    conversation = "6a831ec1-2db1-44a7-8788-9700f3ee6ccd"
+    directory = tmp_path / "brain" / conversation / ".system_generated" / "logs"
+    directory.mkdir(parents=True)
+    name = "transcript.jsonl" if compact else "transcript_full.jsonl"
+
+    def call(name, **args):
+        return {
+            "name": name,
+            "args": {key: json.dumps(value) for key, value in args.items()}
+            if compact
+            else args,
+        }
+
+    path = _write(
+        directory / name,
+        [
+            {"type": "SYSTEM_MESSAGE", "content": "system"},
+            {
+                "type": "USER_INPUT",
+                "content": "<kandev-system>\nKandev Task ID: example-task\n"
+                "Kandev Session ID: example-session\n</kandev-system>\n"
+                "[WORK — DO THE TASK]\nИсходный заголовок",
+            },
+            {
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    call("read_file", Path="/data/a.py"),
+                    call(
+                        "run_command", CommandLine="nl -ba /data/b.py | sed -n '1,10p'"
+                    ),
+                    call("mcp_kandev_set_task_title_kandev", title="Улучшить трекинг"),
+                ],
+            },
+            {"type": "ERROR_MESSAGE", "error": "diagnostic"},
+            {"type": "GENERIC", "content": "first read"},
+            {"type": "GENERIC", "content": "second read"},
+        ],
+    )
+    with path.open("ab") as stream:
+        stream.write(b'{"type":"PLANNER_RESPONSE","content":"unterminated"}')
+
+    result = import_file(repo, path)
+    assert result.warnings == 0
+    assert _rows(repo, "SELECT source_session_id FROM sessions") == [(conversation,)]
+    assert _rows(
+        repo,
+        "SELECT kind, tool_name, target_path FROM blocks WHERE target_path IS NOT NULL ORDER BY block_index",
+    ) == [
+        ("tool_call", "read_file", "/data/a.py"),
+        ("tool_call", "run_command", "/data/b.py"),
+        ("file_read", "read_file", "/data/a.py"),
+        ("file_read", "run_command", "/data/b.py"),
+    ]
+    tags = {
+        "kandev_task_id": "example-task",
+        "kandev_session_id": "example-session",
+        "stage": "work",
+        "task_title": "Улучшить трекинг",
+    }
+    [(label, run_meta)] = _rows(repo, "SELECT label, meta_json FROM runs")
+    assert label == "Улучшить трекинг"
+    assert json.loads(run_meta)["tags"] == tags
+    [(turn_meta,)] = _rows(repo, "SELECT meta_json FROM turns")
+    assert json.loads(turn_meta)["tags"] == tags
+    assert import_file(repo, path, tags={"stage": "review"}).tags_updated
+    [(turn_meta,)] = _rows(repo, "SELECT meta_json FROM turns")
+    assert json.loads(turn_meta)["tags"] == {**tags, "stage": "review"}

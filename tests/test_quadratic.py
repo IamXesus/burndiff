@@ -1,13 +1,16 @@
+import json
 from contextlib import closing
 
 import pytest
 
-from burndiff.analysis.detectors import file_reread
+from burndiff.analysis.detectors import file_reread, schema_tax
 from burndiff.analysis.prompt import prompt_blocks
 from burndiff.analysis.quadratic import analyze_run, workflow_runs
+from burndiff.importers.base import import_file
 from burndiff.ir.db import connect
 from burndiff.ir.models import Block, Session, Turn, Usage
 from burndiff.ir.repo import Repository
+from burndiff.ir.tokens import count_tokens
 
 
 @pytest.fixture
@@ -101,6 +104,125 @@ def test_proxy_history_replay_is_one_block_then_new_file_read(repo, monkeypatch)
     branched = capture(4, history)
     (finding,) = file_reread(branched)
     assert [read.first_seen_turn for read in finding.reads] == [0, 2]
+
+
+@pytest.mark.parametrize("source", ["proxy", "codex"])
+def test_exec_batch_replay_preserves_both_operations_and_token_totals(
+    repo, tmp_path, source
+):
+    code = """
+        await Promise.all([
+          tools.exec_command({cmd: "sed -n '1,80p' a.py"}),
+          tools.exec_command({cmd: "sed -n '1,80p' b.py"})
+        ]);
+    """
+    output = "Two file reads returned their contents."
+    image = {"type": "input_image", "image_url": "data:image/jpeg;base64,YQ=="}
+    context = [
+        {
+            "type": "additional_tools",
+            "tools": [
+                {"type": "custom", "name": "exec", "description": "Run code " * 160},
+            ],
+        },
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "Read both."}],
+        },
+    ]
+
+    def batch(call_id):
+        return [
+            {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": call_id,
+                "input": code,
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": call_id,
+                "output": [
+                    {"type": "input_text", "text": output},
+                    image,
+                ],
+            },
+        ]
+
+    first = batch("c1")
+    positioned = dict(prompt_blocks("openai_responses", {"input": first}))
+    assert list(positioned) == [
+        ("call", "c1", 0),
+        ("call", "c1", 1),
+        ("result", "c1", 0),
+        ("result", "c1", 1),
+        ("result", "c1", "img", 0),
+    ]
+    call_cost, result_cost = count_tokens(code), count_tokens(output)
+    expected = [
+        (call_cost + 1) // 2,
+        call_cost // 2,
+        (result_cost + 1) // 2,
+        result_cost // 2,
+    ]
+    if source == "proxy":
+        run_id = repo.upsert_run(source, "exec", "exec")["id"]
+        for i, history in enumerate(
+            (context + first, context + first, context + first + batch("c2"))
+        ):
+            turn = Turn(Session(), i, "openai_responses", usage=Usage(1000))
+            turn.req_blob_id = repo.store_blob({"input": history})
+            repo.write_turns(run_id, [turn])
+    else:
+        path = tmp_path / "codex.jsonl"
+        records = []
+        for i, items in enumerate((context + first, first, batch("c2"))):
+            records.extend({"type": "response_item", "payload": item} for item in items)
+            records.append(
+                {
+                    "type": "token_usage_record",
+                    "response_id": f"resp_{i}",
+                    "usage": {"in": 1000, "out": 100},
+                }
+            )
+        path.write_text("".join(json.dumps(record) + "\n" for record in records))
+        assert not import_file(repo, path).already_imported
+        assert import_file(repo, path).already_imported
+        assert [
+            (row["turn_index"], row["token_count"])
+            for row in repo.conn.execute(
+                """SELECT turn_index, token_count FROM blocks JOIN turns ON turns.id = turn_id
+                   WHERE kind IN ('tool_call', 'file_read') ORDER BY turn_index, block_index"""
+            )
+        ] == [(i, n) for i in (0, 2) for n in expected]
+
+    burn = analyze_run(repo.conn, workflow_runs(repo.conn)[0])
+    blocks = burn.sessions[0].blocks
+    trace = [b for b in blocks if b.kind in ("tool_call", "file_read")]
+    assert [b.target_path for b in trace] == ["a.py", "b.py"] * 4
+    assert [b.direct_tokens for b in trace] == expected * 2
+    assert all(not b.replayed_event for b in trace)
+    assert [(b.first_seen_turn, b.last_seen_turn) for b in trace] == [(0, 2)] * 4 + [
+        (2, 2)
+    ] * 4
+    assert [(b.kind, b.direct_tokens) for b in blocks if b.kind == "image"] == [
+        ("image", 256),
+        ("image", 256),
+    ]
+    assert [b.preview for b in blocks if b.kind == "thinking"] == ["Read both."]
+    assert [(f.target_path, f.count) for f in file_reread(burn)] == [
+        ("a.py", 2),
+        ("b.py", 2),
+    ]
+    assert schema_tax(burn)[0].unused_tools == ()
+    flame = burn.flamegraph.children["default"].children
+    assert (
+        set(flame["tool_call"].children)
+        == set(flame["file_read"].children)
+        == {"a.py", "b.py"}
+    )
+    assert flame["tool_call"].direct_tokens == 2 * call_cost
+    assert flame["file_read"].direct_tokens == 2 * result_cost
 
 
 @pytest.mark.parametrize(
@@ -282,3 +404,141 @@ def test_unknown_cost_marks_only_lifetimes_that_overlap_it(repo, monkeypatch):
         .children["assistant"]
         .cost_known
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_first", [False, True])
+async def test_kandev_dedupe_keeps_partial_codex_blocks_legacy_context_and_neon(
+    tmp_path,
+    proxy_first,
+):
+    import httpx
+
+    from burndiff.analysis.compare import compare, summarize
+    from burndiff.web.app import create_app
+
+    db = tmp_path / "dedupe.db"
+    meta = {"kandev_task_id": "task-1"}
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+
+        def proxy():
+            run_id = repo.upsert_run("proxy", "kandev:task-1", "Task", meta=meta)["id"]
+            for index, (response, count) in enumerate(
+                (
+                    ("resp_1", 100),
+                    ("ctx-1", 150),
+                    ("resp_retry", 175),
+                )
+            ):
+                req_blob_id = repo.store_blob(
+                    {"input": [{"role": "user", "content": response}]}
+                )
+                repo.write_turns(
+                    run_id,
+                    [
+                        Turn(
+                            Session(),
+                            index,
+                            "openai_responses",
+                            source_turn_id=response,
+                            usage=Usage(count, 5),
+                            req_blob_id=req_blob_id,
+                        ),
+                    ],
+                )
+            return run_id
+
+        def codex():
+            run_id = repo.upsert_run("codex", "rollout", "Codex", meta=meta)["id"]
+            responses = [
+                ("resp_1", 101),
+                ("resp_2", 200),
+                *(("ctx-1", count) for count in (11993, 12253, 12399)),
+            ]
+            repo.write_turns(
+                run_id,
+                [
+                    Turn(
+                        Session(),
+                        index,
+                        "openai",
+                        source_turn_id=response,
+                        usage=Usage(count, 5),
+                        blocks=[Block("msg", f"Codex {count}", "user")],
+                        meta={"turn_id": "ctx-1"}
+                        | ({"provider_response_id": response} if index == 0 else {}),
+                    )
+                    for index, (response, count) in enumerate(responses)
+                ],
+            )
+            repo.write_turns(
+                run_id,
+                [
+                    Turn(
+                        Session("overlap-only"),
+                        0,
+                        "openai",
+                        source_turn_id="resp_retry",
+                        usage=Usage(176, 5),
+                        meta={"provider_response_id": "resp_retry"},
+                    )
+                ],
+            )
+            repo.complete_run(run_id, 0)
+            return run_id
+
+        if proxy_first:
+            proxy_id, codex_id = proxy(), codex()
+        else:
+            codex_id, proxy_id = codex(), proxy()
+        neon = repo.upsert_run("antigravity", "neon", "Neon", meta=meta)["id"]
+        repo.write_turns(
+            neon,
+            [
+                Turn(
+                    Session(),
+                    0,
+                    "antigravity",
+                    source_turn_id="resp_1",
+                    usage=Usage(500, 5),
+                    blocks=[Block("msg", "Neon independent", "user")],
+                ),
+            ],
+        )
+        repo.complete_run(neon, 0)
+        [run] = workflow_runs(conn)
+        assert set(run.run_ids) == {proxy_id, codex_id, neon}
+        assert run.sources == ("antigravity", "codex", "proxy")
+        assert run.run_kind == "kandev"
+        burn = analyze_run(conn, run)
+        expected = [100, 150, 175, 200, 500, 11993, 12253, 12399]
+        assert (
+            sorted(
+                turn["input_tokens"]
+                for session in burn.sessions
+                for turn in session.turns
+            )
+            == expected
+        )
+        assert len(burn.sessions) == 3
+        assert {
+            block.preview for session in burn.sessions for block in session.blocks
+        } >= {
+            "Codex 200",
+            "Codex 11993",
+            "Codex 12253",
+            "Codex 12399",
+            "Neon independent",
+        }
+        assert summarize(burn)[0].input_tokens == sum(expected)
+        comparison = compare(conn, str(proxy_id), str(codex_id))
+        assert comparison["a"]["input_tokens"] == sum(expected)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(db)),
+        base_url="http://test",
+    ) as client:
+        response = await client.get(f"/api/runs/{codex_id}/timeline")
+    assert response.status_code == 200
+    assert sorted(turn["input_tokens"] for turn in response.json()["turns"]) == expected

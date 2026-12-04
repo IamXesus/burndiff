@@ -1,206 +1,110 @@
-import { useEffect, useState } from "react";
-import { type Run, useResource } from "./api";
-import { runOptionLabel } from "./format";
-import {
-  COPY,
-  type Lang,
-  type Theme,
-  readInitialLang,
-  readInitialTheme,
-  safeStorageSet,
-} from "./i18n";
+import { useEffect, useMemo, useState } from "react";
+import { type Filters, type RunSummary, useResource } from "./api";
+import { Sidebar } from "./components/Sidebar";
+import { COPY, DASHBOARD, readInitialLang, readInitialTheme, safeStorageSet } from "./i18n";
 import { ComparePage } from "./pages/ComparePage";
-import { ProfilerPage } from "./pages/ProfilerPage";
+import { OverviewPage } from "./pages/OverviewPage";
+import { RunDetailPage } from "./pages/RunDetailPage";
+import { RunsPage } from "./pages/RunsPage";
 
-type Screen = "profiler" | "compare";
+type Route = { page: "overview" | "runs" | "compare" | "legacy" } | { page: "detail"; id: number };
 
-const readScreen = (): Screen =>
-  window.location.hash === "#compare" ? "compare" : "profiler";
-
-function applyThemeToDom(theme: Theme) {
-  document.documentElement.setAttribute("data-theme", theme);
-  const meta = document.querySelector('meta[name="color-scheme"]');
-  if (meta) meta.setAttribute("content", theme);
+function readRoute(): Route {
+  const hash = window.location.hash;
+  const run = /^#runs\/(\d+)$/.exec(hash);
+  if (run) return { page: "detail", id: Number(run[1]) };
+  if (hash === "#runs") return { page: "runs" };
+  if (hash === "#compare") return { page: "compare" };
+  if (hash === "#profiler") return { page: "legacy" };
+  return { page: "overview" };
 }
 
-export function App() {
-  const [screen, setScreen] = useState<Screen>(readScreen);
-  const [lang, setLang] = useState<Lang>(readInitialLang);
-  const [theme, setTheme] = useState<Theme>(readInitialTheme);
-  const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+const DEFAULT_FILTERS: Filters = { source: "", model: "", period: "all", hideNoise: true };
+const EMPTY_RUNS: RunSummary[] = [];
 
-  const runs = useResource<Run[]>("/api/runs");
-  const t = COPY[lang];
+export function App() {
+  const [route, setRoute] = useState(readRoute);
+  const [lang, setLang] = useState(readInitialLang);
+  const [theme, setTheme] = useState(readInitialTheme);
+  const [filters, setFilters] = useState(DEFAULT_FILTERS);
+  const [lastRun, setLastRun] = useState<number | null>(null);
+  const runs = useResource<RunSummary[]>("/api/runs");
+  const readyRuns = runs.status === "ready" ? runs.data : EMPTY_RUNS;
+  const t = DASHBOARD[lang];
+  const facets = useMemo(() => ({
+    sources: [...new Set(readyRuns.flatMap((run) => run.sources ?? [run.source]))].sort(),
+    models: [...new Set(readyRuns.flatMap((run) => run.models ?? []))].sort(),
+  }), [readyRuns]);
 
   useEffect(() => {
-    const onHash = () => {
-      const h = window.location.hash;
-      if (h === "#compare") setScreen("compare");
-      else if (h === "#profiler" || h === "") setScreen("profiler");
-    };
+    const onHash = () => setRoute(readRoute());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
   useEffect(() => {
-    applyThemeToDom(theme);
+    document.documentElement.dataset.theme = theme;
+    document.querySelector('meta[name="color-scheme"]')?.setAttribute("content", theme);
     safeStorageSet("burndiff-theme", theme);
   }, [theme]);
 
   useEffect(() => {
-    document.documentElement.setAttribute("lang", lang);
+    document.documentElement.lang = lang;
     safeStorageSet("burndiff-lang", lang);
   }, [lang]);
 
   useEffect(() => {
-    const screenName = screen === "compare" ? t.tabCompare : t.tabProfiler;
-    document.title = `${screenName} · burndiff`;
-  }, [screen, t.tabCompare, t.tabProfiler]);
+    const page = route.page === "detail" || route.page === "legacy" ? t.run : t[route.page];
+    document.title = `${page} · burndiff`;
+    if (route.page === "detail") setLastRun(route.id);
+  }, [route, t]);
 
   useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === "burndiff-theme") {
-        if (event.newValue === "light" || event.newValue === "dark") {
-          setTheme(event.newValue);
-        }
-      } else if (event.key === "burndiff-lang") {
-        if (event.newValue === "en" || event.newValue === "ru") {
-          setLang(event.newValue);
-        }
-      }
+    if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+  }, [route]);
+
+  useEffect(() => {
+    const onStorage = ({ key, newValue }: StorageEvent) => {
+      if (key === "burndiff-theme" && (newValue === "light" || newValue === "dark")) setTheme(newValue);
+      if (key === "burndiff-lang" && (newValue === "en" || newValue === "ru")) setLang(newValue);
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, []);
 
-  const readyRuns = runs.status === "ready" ? runs.data : [];
-  const activeRunId =
-    selectedRunId !== null && readyRuns.some((r) => r.id === selectedRunId)
-      ? selectedRunId
-      : (readyRuns[0]?.id ?? null);
-
-  const navigate = (next: Screen) => {
-    const targetHash = next === "compare" ? "#compare" : "#profiler";
-    if (window.location.hash !== targetHash) {
-      window.location.hash = targetHash;
-    }
-    setScreen(next);
-  };
+  const legacyRun = lastRun ?? readyRuns.find((run) => !run.is_single_turn)?.id ?? readyRuns[0]?.id;
+  const id = route.page === "detail" ? route.id : route.page === "legacy" ? legacyRun : undefined;
+  const compareRuns = readyRuns.filter((run) =>
+    (!filters.source || (run.sources ?? [run.source]).includes(filters.source)) &&
+    (!filters.model || run.models?.includes(filters.model)) &&
+    (!filters.hideNoise || !run.is_single_turn) &&
+    (filters.period === "all" || (run.last_turn_at != null &&
+      Date.parse(run.last_turn_at) >= Date.now() - { "24h": 1, "7d": 7, "30d": 30 }[filters.period] * 86400000)),
+  );
 
   return (
-    <div id="app-shell" className="app viz-root">
-      <a
-        className="skip-link visually-hidden"
-        href="#main-content"
-        onClick={(e) => {
-          e.preventDefault();
-          const main = document.getElementById("main-content");
-          main?.focus();
-        }}
-      >
-        {t.skipToContent}
-      </a>
-
-      <header className="topbar">
-        <div className="topbar-left">
-          <a
-            className="logo"
-            href="#profiler"
-            onClick={(e) => {
-              e.preventDefault();
-              navigate("profiler");
-            }}
-          >
-            <span className="dot" aria-hidden="true" />
-            burndiff
-          </a>
-
-          <nav className="tabs" aria-label={t.mainNav}>
-            <button
-              type="button"
-              className={`tab-btn${screen === "profiler" ? " active" : ""}`}
-              aria-current={screen === "profiler" ? "page" : undefined}
-              onClick={() => navigate("profiler")}
-            >
-              {t.tabProfiler}
-            </button>
-            <button
-              type="button"
-              className={`tab-btn${screen === "compare" ? " active" : ""}`}
-              aria-current={screen === "compare" ? "page" : undefined}
-              onClick={() => navigate("compare")}
-            >
-              {t.tabCompare}
-            </button>
-          </nav>
-        </div>
-
-        <div className="topbar-right">
-          {screen === "profiler" && readyRuns.length > 0 && activeRunId !== null ? (
-            <select
-              className="run-select"
-              aria-label={t.runSelectLabel}
-              value={activeRunId}
-              onChange={(e) => setSelectedRunId(Number(e.target.value))}
-            >
-              {readyRuns.map((run) => (
-                <option key={run.id} value={run.id}>
-                  {runOptionLabel(run)}
-                </option>
-              ))}
-            </select>
-          ) : null}
-
-          <button
-            type="button"
-            className="lang-toggle"
-            aria-label={t.langToggleLabel}
-            onClick={() => setLang((prev) => (prev === "en" ? "ru" : "en"))}
-          >
-            {lang.toUpperCase()}
-          </button>
-
-          <button
-            type="button"
-            className="theme-toggle"
-            aria-label={theme === "dark" ? t.themeToLight : t.themeToDark}
-            title={theme === "dark" ? t.themeToLight : t.themeToDark}
-            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-          >
-            <span aria-hidden="true">{theme === "dark" ? "🌙" : "☀️"}</span>
-          </button>
-        </div>
-      </header>
-
-      <main id="main-content" tabIndex={-1}>
-        {runs.status === "loading" ? (
-          <progress className="loading-bar" aria-label={t.loadingRuns} />
-        ) : null}
-
-        {runs.status === "error" ? (
-          <p className="alert-banner" role="alert">
-            {t.errorRuns} {runs.message}
-          </p>
-        ) : null}
-
-        {runs.status === "ready" && readyRuns.length === 0 ? (
-          <section className="card empty-card">
-            <h1>{t.emptyTitle}</h1>
-            <p>
-              {t.emptyBodyPrefix} <code>burndiff demo</code>
-              {t.emptyBodyMid1} <code>burndiff import</code>
-              {t.emptyBodyMid2} <code>burndiff proxy</code>.
-            </p>
-          </section>
-        ) : null}
-
-        {runs.status === "ready" && readyRuns.length > 0 && activeRunId !== null ? (
-          screen === "compare" ? (
-            <ComparePage runs={readyRuns} lang={lang} />
-          ) : (
-            <ProfilerPage runId={activeRunId} lang={lang} />
-          )
-        ) : null}
+    <div id="app-shell" className="dashboard viz-root">
+      <a className="skip-link visually-hidden" href="#main-content" onClick={(event) => {
+        event.preventDefault();
+        document.getElementById("main-content")?.focus();
+      }}>{COPY[lang].skipToContent}</a>
+      <Sidebar page={route.page} filters={filters} onFilters={setFilters}
+        sources={facets.sources} models={facets.models} lang={lang} theme={theme}
+        onLang={() => setLang((value) => value === "en" ? "ru" : "en")}
+        onTheme={() => setTheme((value) => value === "dark" ? "light" : "dark")} />
+      <main id="main-content" className={id !== undefined ? "main-shell trace-shell" : "main-shell"} tabIndex={-1}>
+        {route.page === "overview" && <OverviewPage filters={filters} lang={lang}
+          emptyDatabase={runs.status === "ready" && readyRuns.length === 0}
+          onClear={() => setFilters(DEFAULT_FILTERS)} />}
+        {route.page === "runs" && <RunsPage filters={filters} lang={lang} onClear={() => setFilters(DEFAULT_FILTERS)} />}
+        {route.page === "compare" && (runs.status === "ready" ? (
+          <div className="screen"><ComparePage runs={compareRuns} lang={lang} /></div>
+        ) : <p className="screen" role={runs.status === "error" ? "alert" : "status"}>{runs.status === "error" ? t.failed : t.loading}</p>)}
+        {id !== undefined && <RunDetailPage key={id} runId={id} lang={lang} />}
+        {route.page === "legacy" && id === undefined &&
+          <p className="screen" role={runs.status === "error" ? "alert" : "status"}>
+            {runs.status === "ready" ? t.empty : runs.status === "error" ? t.failed : t.loading}
+          </p>}
       </main>
     </div>
   );

@@ -3,7 +3,10 @@
 import json
 from collections import deque
 from collections.abc import Iterable, Iterator
+from dataclasses import replace
+from pathlib import Path
 
+from burndiff.analysis.exec_parser import is_exec_output_error, parse_shell_cmd
 from burndiff.ir.models import Block, Session, Turn, Usage
 
 from .base import estimated_usage, number, obj, string, text_parts, tool_details
@@ -18,7 +21,22 @@ def _step(record: dict) -> tuple[str | None, dict]:
 
 def matches(record: dict) -> bool:
     kind, _ = _step(record)
-    return kind in {"PLANNER_RESPONSE", "GENERIC", "CHECKPOINT", "USER_INPUT"}
+    return kind in {
+        "PLANNER_RESPONSE",
+        "GENERIC",
+        "CHECKPOINT",
+        "USER_INPUT",
+        "ERROR_MESSAGE",
+        "SYSTEM_MESSAGE",
+    }
+
+
+def conversation_id(path: Path) -> str | None:
+    parts = path.parts
+    for index in range(len(parts) - 2, -1, -1):
+        if parts[index] == "brain":
+            return parts[index + 1]
+    return None
 
 
 def _usage(data: dict, step: dict) -> Usage | None:
@@ -34,36 +52,64 @@ def _usage(data: dict, step: dict) -> Usage | None:
     return Usage(uncached + cached + written, output, cached, written)
 
 
+def _decode(value: object) -> object:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (ValueError, RecursionError):
+            pass
+    return value
+
+
 def _calls(value: object) -> Iterator[Block]:
     for item in value if isinstance(value, list) else ():
         call = obj(item)
         if not call:
             continue
         function = obj(call.get("function")) or call
-        args = function.get("arguments", function.get("args", function.get("input")))
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except (ValueError, RecursionError):
-                pass
+        args = _decode(
+            function.get("arguments", function.get("args", function.get("input")))
+        )
+        if isinstance(args, dict) and all(isinstance(v, str) for v in args.values()):
+            # Compact logs encode each argument as JSON. Full logs keep native values.
+            decoded = {key: _decode(value) for key, value in args.items()}
+            if any(isinstance(v, str) and v != args[key] for key, v in decoded.items()):
+                args = decoded
         name, path = tool_details(
             function.get("name") or function.get("tool_name"), args
         )
+        if name == "run_command" and (cmd := string(obj(args).get("CommandLine"))):
+            path = parse_shell_cmd(cmd).target_path
         yield Block(
             "tool_call", args, "assistant", target_path=path, tool_name=name, args=args
         )
 
 
-def read_turns(records: Iterable[dict]) -> Iterator[Turn]:
-    session = Session()
+def read_turns(
+    records: Iterable[dict | None], fallback_session_id: str | None = None
+) -> Iterator[Turn | None]:
+    session = Session(fallback_session_id or "default")
     current = None
     queued = []
     calls = deque()
     compacted = False
     for record in records:
+        if record is None:
+            if current is not None:
+                yield replace(
+                    current,
+                    blocks=list(current.blocks),
+                    usage=current.usage or estimated_usage(current.blocks),
+                )
+            yield None
+            continue
         kind, step = _step(record)
         if current is None:
-            session_id = string(record.get("session_id") or record.get("trajectory_id"))
+            session_id = string(
+                record.get("session_id")
+                or record.get("conversation_id")
+                or record.get("trajectory_id")
+            )
             if session_id:
                 session = Session(session_id)
 
@@ -140,11 +186,18 @@ def read_turns(records: Iterable[dict]) -> Iterator[Turn]:
                     target_path=path,
                     tool_name=call.tool_name if call else None,
                     args=call.args if call else None,
-                    is_error=any(
-                        item.get("is_error") is True
-                        or item.get("status") == "ERROR"
-                        or bool(item.get("error"))
-                        for item in (fields, step)
+                    is_error=(
+                        bool(
+                            call
+                            and call.tool_name == "run_command"
+                            and is_exec_output_error(result)
+                        )
+                        or any(
+                            item.get("is_error") is True
+                            or item.get("status") == "ERROR"
+                            or bool(item.get("error"))
+                            for item in (fields, step)
+                        )
                     ),
                 )
             )

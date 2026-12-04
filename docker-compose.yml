@@ -10,11 +10,15 @@ services:
     command: ["proxy", "--host", "0.0.0.0"]
     environment:
       - BURNDIFF_UPSTREAM
+      - BURNDIFF_PRICING_PATH
     ports:
       - "127.0.0.1:8787:8787"
   ui:
     <<: *burndiff
     command: ["ui", "--host", "0.0.0.0", "--no-open"]
+    environment:
+      - BURNDIFF_INGEST_TOKEN
+      - BURNDIFF_PRICING_PATH
     ports:
       - "127.0.0.1:8788:8788"
 

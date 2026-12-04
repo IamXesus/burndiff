@@ -1,11 +1,12 @@
 """Import Codex rollouts, counting one turn per response rather than per task."""
 
-import json
 from collections.abc import Iterable, Iterator
+from dataclasses import replace
 
+from burndiff.analysis.prompt import Calls, call_blocks, response_context, result_blocks
 from burndiff.ir.models import Block, Session, Turn, Usage
 
-from .base import number, obj, string, text_parts, tool_details
+from .base import JsonlRecords, content_blocks, number, obj, parse_line, string
 
 
 def matches(record: dict) -> bool:
@@ -16,6 +17,8 @@ def matches(record: dict) -> bool:
         "event_msg",
         "token_usage_record",
         "compacted",
+        "additional_tools",
+        "reasoning",
     )
 
 
@@ -72,6 +75,32 @@ def modern_total(record: dict) -> int | None:
     return None
 
 
+def watch_snapshot_end(
+    records: JsonlRecords, modern_totals: set[int], *, follow: bool
+) -> int:
+    pending_legacy = None
+    for line in records.lines():
+        if b'"token_usage_record"' not in line and not (
+            follow and (b'"token_count"' in line or b'"task_complete"' in line)
+        ):
+            continue
+        kind, data = _entry(parse_line(line) or {})
+        if kind == "token_usage_record" and _usage(data.get("usage")) is not None:
+            if (total := _total(_thread_usage(data))) is not None:
+                modern_totals.add(total)
+            pending_legacy = None
+        elif follow and kind == "event_msg":
+            if data.get("type") == "token_count":
+                info = obj(data.get("info")) or data
+                total = _total(info.get("total_token_usage", info.get("total")))
+                if total is not None and total not in modern_totals:
+                    pending_legacy = records.bytes_read - len(line)
+            elif data.get("type") == "task_complete":
+                pending_legacy = None
+    # The last legacy counter may be a mirror of the next provider record.
+    return records.bytes_read if pending_legacy is None else pending_legacy
+
+
 def _delta(total: Usage, previous: Usage) -> Usage | None:
     if (
         total.input_tokens < previous.input_tokens
@@ -90,43 +119,52 @@ def _delta(total: Usage, previous: Usage) -> Usage | None:
     )
 
 
-def _item(data: dict, calls: dict[str, Block]) -> Block | None:
+def _item(
+    data: dict,
+    calls: dict[str, Calls],
+    seen_exec_calls: set[str],
+    seen_exec_outputs: set[str],
+) -> list[Block]:
+    context = response_context(data)
+    if context is not None:
+        return context
     kind = data.get("type")
     if kind == "message":
-        return Block("msg", text_parts(data.get("content")), string(data.get("role")))
-    if kind == "reasoning":
-        return Block("thinking", text_parts(data.get("summary")), "assistant")
+        return content_blocks("msg", data.get("content"), string(data.get("role")))
     call_id = string(data.get("call_id"))
     if kind in ("function_call", "custom_tool_call"):
-        args = data.get("arguments", data.get("input"))
-        if isinstance(args, str) and kind == "function_call":
-            try:
-                args = json.loads(args)
-            except (ValueError, RecursionError):
-                pass
-        name, path = tool_details(data.get("name"), args)
-        block = Block(
-            "tool_call", args, "assistant", target_path=path, tool_name=name, args=args
+        if call_id in seen_exec_calls:
+            return []
+        entries = call_blocks(
+            data.get("name"),
+            data.get("arguments", data.get("input")),
+            custom=kind == "custom_tool_call",
         )
-        if call_id:
-            calls[call_id] = block
-        return block
+        if call_id is not None:
+            if entries[0][0].token_count is not None:
+                seen_exec_calls.add(call_id)
+            calls[call_id] = entries
+        return [block for block, _ in entries]
     if kind in ("function_call_output", "custom_tool_call_output"):
-        call = calls.pop(call_id, None)
-        path = call.target_path if call else None
-        return Block(
-            "file_read" if path else "tool_result",
-            text_parts(data.get("output")),
-            "tool",
-            target_path=path,
-            tool_name=call.tool_name if call else None,
-            args=call.args if call else None,
-            is_error=data.get("is_error") is True or data.get("success") is False,
+        if call_id in seen_exec_outputs:
+            return []
+        origins = calls.pop(call_id, [])
+        if call_id is not None and call_id in seen_exec_calls:
+            seen_exec_outputs.add(call_id)
+        results, images = result_blocks(
+            data.get("output"),
+            data.get("name"),
+            origins,
+            data.get("is_error") is True or data.get("success") is False,
+            custom=kind == "custom_tool_call_output",
         )
-    return None
+        return results + images
+    return []
 
 
-def read_turns(records: Iterable[dict], modern_totals: set[int]) -> Iterator[Turn]:
+def read_turns(
+    records: Iterable[dict | None], modern_totals: set[int]
+) -> Iterator[Turn | None]:
     session = Session()
     model = None
     provider = "openai"
@@ -134,12 +172,20 @@ def read_turns(records: Iterable[dict], modern_totals: set[int]) -> Iterator[Tur
     current = None
     blocks = []
     calls = {}
+    seen_exec_calls = set()
+    seen_exec_outputs = set()
     seen_responses = set()
     seen_totals = set()
     previous = Usage()
     compacted = False
 
     for record in records:
+        if record is None:
+            if current is not None:
+                # Blocks between usage records belong to the next response.
+                yield replace(current, blocks=list(current.blocks))
+            yield None
+            continue
         kind, data = _entry(record)
         timestamp = string(record.get("timestamp"))
         if kind == "session_meta":
@@ -153,10 +199,10 @@ def read_turns(records: Iterable[dict], modern_totals: set[int]) -> Iterator[Tur
                 compacted = True
             else:
                 current.is_compaction = True
-        elif kind == "response_item":
-            block = _item(data, calls)
-            if block is not None:
-                blocks.append(block)
+        elif kind in ("response_item", "additional_tools", "reasoning"):
+            if kind != "response_item" and "type" not in data:
+                data = {**data, "type": kind}
+            blocks.extend(_item(data, calls, seen_exec_calls, seen_exec_outputs))
         elif kind == "token_usage_record":
             response_id = string(data.get("response_id"))
             usage = _usage(data.get("usage"))
@@ -187,6 +233,11 @@ def read_turns(records: Iterable[dict], modern_totals: set[int]) -> Iterator[Tur
         if current is not None:
             yield current
         context_id = string(data.get("turn_id")) or task_turn_id
+        meta = {}
+        if context_id:
+            meta["turn_id"] = context_id
+        if response_id:
+            meta["provider_response_id"] = response_id
         current = Turn(
             session,
             current.turn_index + 1 if current else 0,
@@ -197,7 +248,7 @@ def read_turns(records: Iterable[dict], modern_totals: set[int]) -> Iterator[Tur
             usage=usage,
             is_compaction=compacted,
             blocks=blocks,
-            meta={"turn_id": context_id} if context_id else None,
+            meta=meta or None,
         )
         blocks = []
         compacted = False

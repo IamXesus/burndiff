@@ -14,22 +14,22 @@ Download the wheel from the `python-distributions` CI artifact or build it from
 source. The wheel requires Python 3.12 or later and includes the web UI.
 
 ```sh
-uvx --from ./dist/burndiff-0.2.0-py3-none-any.whl burndiff --version
-uvx --from ./dist/burndiff-0.2.0-py3-none-any.whl burndiff demo
+uvx --from ./dist/burndiff-0.3.0-py3-none-any.whl burndiff --version
+uvx --from ./dist/burndiff-0.3.0-py3-none-any.whl burndiff demo
 ```
 
-The version command prints `0.2.0`. Add `--offline` to `uvx` once the required
+The version command prints `0.3.0`. Add `--offline` to `uvx` once the required
 Python environment and dependencies are cached. To install into an active Python
-environment, run `pip install ./dist/burndiff-0.2.0-py3-none-any.whl`.
+environment, run `pip install ./dist/burndiff-0.3.0-py3-none-any.whl`.
 
-The demo seeds two synthetic runs, `v1` and `v2`. Open the Profiler at
-http://127.0.0.1:8788, select `v1`, and switch to Compare to see how the two runs
-differ. Use `demo --no-open` to start the server without opening a browser, or
+The demo seeds two synthetic runs, `v1` and `v2`. Open Overview at
+http://127.0.0.1:8788, then open a run from Runs or select both versions in
+Compare. Use `demo --no-open` to start the server without opening a browser, or
 `demo --no-ui` to seed the database without starting the server. Run
 `burndiff ui` to browse existing runs. Both commands accept `--host`, `--port`,
 and `--db`. Reload the page after importing or capturing a run.
 
-![Profiler showing the demo token budget, stages, and flamegraph](docs/profiler-dark.png)
+![Overview with token usage, cache hits, cost, cache busts, and run rankings](docs/overview-dark.png)
 
 ### Docker Compose
 
@@ -43,6 +43,11 @@ Both ports are published on loopback by default. The services share the
 `burndiff-data` volume and use `/data/burndiff.db`. Uvicorn access logging is
 disabled on the proxy so URLs containing Gemini's `key` query parameter are
 kept out of the access log.
+
+Set `BURNDIFF_INGEST_TOKEN` in the Compose environment to enable HTTP ingest on
+`ui`. To use a custom pricing catalog, mount the file read-only in both
+services and set `BURNDIFF_PRICING_PATH` to its path inside the containers.
+[VM127 upgrade and rollback runbook (Russian)](docs/vm127-upgrade.md)
 
 ## Import transcripts
 
@@ -83,6 +88,55 @@ results, compaction boundaries, and sidechain sessions. The supported subset was
 checked against the Claude Agent SDK documentation and tested with a synthetic
 fixture. [Sessions](https://code.claude.com/docs/en/agent-sdk/sessions) · [Token usage](https://code.claude.com/docs/en/agent-sdk/cost-tracking)
 
+## Watch active transcripts
+
+```sh
+burndiff watch --once --path /path/to/transcripts --db ~/.burndiff/burndiff.db
+burndiff watch --source antigravity --interval 2
+```
+
+By default, `watch` discovers Antigravity logs under
+`~/.gemini/antigravity-cli/brain`, Codex rollouts under `~/.codex/sessions`,
+and Claude Code sessions under `~/.claude/projects`. Repeat `--path` to watch
+specific files or directories. A newline completes a JSONL record. The
+watcher prefers full Antigravity blocks when both sibling files are
+available and follows new turns and tool results from either file.
+Committed turns appear immediately in the UI and CLI.
+
+The watcher saves acknowledged positions per destination in
+`~/.burndiff/watch-state.json`. Use `--state` to give independent watcher
+processes separate cursor files. Restarting with the same cursor resumes
+delivery. Retrying a committed batch keeps the same turn IDs and can add
+blocks that arrived late. Use `import` for a separate, completed snapshot.
+In continuous mode, a trailing Codex legacy counter waits for the next usage
+record or task completion so a late provider record can supersede its mirror.
+
+To send batches over a private LAN, set `BURNDIFF_INGEST_TOKEN` to the same
+secret on the UI host and the watcher host before starting the processes.
+
+```sh
+# On the receiver
+burndiff ui --host 0.0.0.0 --no-open
+# On the machine with the transcripts
+burndiff watch --target http://burndiff.lan:8788
+```
+
+`ui --ingest-token` and `watch --token` also accept the token explicitly. With
+the token configured, `POST /api/ingest` accepts bearer-authenticated JSON
+batches of up to 8 MiB and acknowledges them after the SQLite commit. Use a
+local database for individual turns larger than the HTTP limit. The watcher
+connects directly to the ingest host, bypasses environment proxies, and
+retries transient failures. The ingest route is absent by default.
+Run `watch --once --target ...` for a single scan against that receiver. The
+remote target replaces `--db`.
+
+A batch identifies a transcript with `source` and `source_key`, carries
+`label` and `run_meta`, and includes one `session` and its ordered `turns`.
+Keep each `turn_index` stable across retries and include each block's
+`token_count` when known. The response includes `run_id`, `accepted_turns`,
+`max_turn_index`, and `last_turn_blocks`. The accepted count includes newly
+inserted turns and turns whose block lists grew.
+
 ## Capture model calls
 
 ```sh
@@ -96,9 +150,13 @@ Point your client to the local proxy. It supports OpenAI Chat
 upstream by default. For a local mock server or CPA, set
 `--upstream http://127.0.0.1:8080` or `BURNDIFF_UPSTREAM`.
 
-When using Kandev and CPA, keep `flow`, `ver`, and `run` the same for all steps of
-a task and vary `stage` among `plan`, `dev`, and `review`. For example, use the
-following endpoint for the planning stage.
+The proxy classifies requests by Kandev task and workflow stage from user
+messages. Captures and imports sharing a Kandev task can appear in the same
+run. A confirmed proxy/Codex match counts once in analytics. For calls outside
+Kandev, a stable cache key or thread identity groups calls into a run. Calls
+without either context fall into provider/model background runs. The web UI
+hides single-turn noise by default. Use explicit tags to override automatic
+classification, for example to label the planning stage.
 
 ```text
 http://127.0.0.1:8787/t/flow=kandev,ver=v12,stage=plan,run=task-42/v1/chat/completions
@@ -117,6 +175,20 @@ the archive. It reads usage through the end of SSE streams, marks truncated JSON
 as `truncated`, and estimates usage offline for OpenAI Chat SSE without usage
 counts. Scrubbing and SQLite writes follow response delivery. Open captured runs
 with `burndiff runs` and `burndiff inspect`.
+
+To apply current classification and cache diagnostics to previously archived
+proxy requests, preview the changes and then run:
+
+```sh
+burndiff reindex --db ~/.burndiff/burndiff.db --dry-run
+burndiff reindex --db ~/.burndiff/burndiff.db
+```
+
+The dry run reports how many turns would change. Applying the plan updates
+classification and cache diagnostics atomically. Reindex keeps existing turns
+and blobs and can be run again. Calls without an archived request
+retain their run and session. On databases captured before tag provenance was
+stored, overrides are inferred from the recorded non-default tags.
 
 ## Report and compare
 
@@ -153,9 +225,9 @@ a known path.
 Input cost is attributed using the average input-token price on each turn,
 including cache reads, cache writes, and regular input. If estimated block
 sizes exceed the input usage, cost shares are scaled down to the actual input
-cost. Run totals include output tokens. If any turn's cost is unknown, the
-overall JSON `cost_usd` is `null`. The CLI displays unknown cost as `—` and
-known zero cost as `$0.00`.
+cost. Run totals include output tokens. When pricing is partial, the total
+sums the priced turns and reports how many turns lack a price. The CLI
+displays unknown cost as `—` and known zero cost as `$0.00`.
 
 `compare A B` accepts numeric run IDs or values of the `ver` tag. Imported and
 proxied stages with identical `flow`, `ver`, and `run` tags are grouped into a
@@ -167,17 +239,22 @@ absolute change in quadratic tokens, using medians for groups. In JSON,
 reads, `cache_write_tokens` counts writes, and `quadratic_tool_waste_tokens`
 counts tokens spent resending tool results.
 
-### Web profiler
+### Web UI
 
-Profiler shows the token budget and findings for the whole run. Select a stage
-from Workflow stages or from the flamegraph to filter the block breakdown,
-timeline, and findings. The timeline groups the visible calls by stage.
-Select any bar to open the turn drawer. Red dots mark confirmed cache busts.
-The drawer shows the reason, lost tokens and cost, plus the first changed
-JSONPath and a unified diff with five lines of context when available.
-The latency row appears when latency was recorded.
+Overview shows usage, spend, cache hits, and estimated savings. Runs lists
+task and thread histories with search and sorting. Filter by source, model,
+or time period in the sidebar. The UI offers English and Russian plus dark
+and light themes. The screenshots use synthetic data.
 
-![Turn drawer showing a confirmed cache bust and a unified diff](docs/drawer-diff.png)
+![Runs table with source, model, and period filters](docs/runs-dark.png)
+
+Open a run to see its Waterfall, Flamegraph, and Findings views. The Waterfall
+groups turns and tool operations by stage and session. Select a row to inspect
+token and cost breakdowns, sanitized previews, or available cache diffs.
+With focus in the Waterfall, use `↑` and `↓` to navigate, `E` to expand all,
+`W` to collapse all, and `Esc` to close the Inspector.
+
+![Waterfall with grouped trace rows and the Inspector showing a cache bust](docs/waterfall-dark.png)
 
 Compare shows absolute B−A and relative-to-A deltas. An unknown value or zero
 baseline yields `—` in the relevant relative delta. Group comparisons let you
@@ -185,7 +262,7 @@ switch between median and p90 in the table. The side-by-side flamegraphs use a
 common scale and show summed totals for groups. The total cost in the summary
 includes output.
 
-![Compare showing the two demo workflow versions](docs/compare-dark.png)
+![Compare showing baseline and candidate workflow groups with token and cost deltas](docs/compare-dark.png)
 
 ### Read-only Web API
 
@@ -193,13 +270,16 @@ The API schema is available at `/openapi.json`. All routes below use `GET`.
 
 | Route | Result |
 | --- | --- |
+| `/api/overview` | Token and cost totals, trend, run rankings, and estimated savings |
 | `/api/runs` | Runs with canonical IDs |
 | `/api/runs/{run_id}` | Run metrics, stages, budget, flamegraph, findings, and sessions |
+| `/api/runs/{run_id}/trace` | Task, stage, session, turn, and operation tree |
 | `/api/runs/{run_id}/flamegraph?stage=plan&metric=quadratic_tokens` | Flamegraph with the requested node `value`. Omit `stage` for the whole run. Metrics are `quadratic_tokens`, `direct_tokens`, and `cost_usd`. |
 | `/api/runs/{run_id}/findings` | Four detectors' findings |
 | `/api/runs/{run_id}/timeline` | Calls ordered by stage (`plan`, `dev`, `review`, then other stages alphabetically), session ID, and local index |
 | `/api/sessions/{session_id}/timeline` | Calls for one session in local turn order |
 | `/api/turns/{turn_id}/cache-diff` | Turn details and available prefix diff, keyed by global turn ID |
+| `/api/turns/{turn_id}/detail` | Turn metrics and sanitized block previews |
 | `/api/compare?a=v1&b=v2&flow=kandev-mvp` | Comparison by version or run ID |
 
 In the run summary, `budget_breakdown` divides tokens among cache reads, other
@@ -210,12 +290,21 @@ and `cache-diff` report the original loss relative to the previous cache.
 `tags`. `waste_summary` counts savings for each block once. The flamegraph's
 `cost_usd` metric attributes input cost.
 
+The Codex code-mode parser reads literal tool calls inside `exec` statically.
+Recognized operations appear in the Waterfall, flamegraph, and findings. When
+no supported call can be identified, the parser keeps the batch as one
+operation. The batch's code and text output tokens are distributed across its
+operations. Image payloads use a size-based estimate of 256 to 1,600 tokens
+per image.
+
 ## Local pricing
 
 Built-in rates are in USD per million tokens. Estimated rates for Neon,
 Hydrogen, and Argon use Gemini 3.1 Pro pricing. Sol, Astra, and Terra use
-GPT-5.2 pricing. Define local rates and aliases in `~/.burndiff/pricing.toml`, or
-set `BURNDIFF_PRICING_PATH` to use another file.
+GPT-5.2 pricing. Set `BURNDIFF_PRICING_PATH` to a JSON or TOML catalog. Without
+this setting, burndiff reads `~/.burndiff/pricing.json` and uses
+`~/.burndiff/pricing.toml` when the JSON file is absent. Both formats use
+`models` and `aliases` mappings.
 
 ```toml
 [models."local-model"]
@@ -231,8 +320,16 @@ my-model = "local-model"
 
 Omitted cache-write rates use the `input` rate. Changes apply on the next
 operation. A local override takes precedence over recorded costs, and older
-records without a cost can be priced from available rates. Missing or invalid
-pricing files fall back to the built-in catalog.
+records without a cost can be priced from available rates. An unavailable or
+invalid selected catalog leaves the built-in rates in effect, including zero
+rates for `Qwen*`, `RedHatAI/*`, `*-nvfp4`, `*-oq4*`, `ollama/*`, `vllm/*`,
+and `local/*`.
+
+Run metrics and `waste_summary` sum the known `cost_usd`, report
+`unpriced_turns`, and set `cost_partial` when the total combines priced and
+unpriced turns. For `waste_summary`, the count covers turns carrying blocks
+with estimated savings. If none of the relevant turns can be priced,
+`cost_usd` is null. An empty total is zero.
 
 ## Build and test
 

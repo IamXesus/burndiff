@@ -3,10 +3,25 @@
 import json
 from collections import defaultdict, deque
 
-from burndiff.importers.base import obj, string, text_parts, tool_details
+from burndiff.importers.base import (
+    content_blocks,
+    obj,
+    split_images,
+    string,
+    text_parts,
+)
 from burndiff.ir.models import Block
+from burndiff.ir.scrub import content_text
+from burndiff.ir.tokens import count_tokens
 
 from .cache_diff import MESSAGE_KEYS, messages
+from .exec_parser import (
+    describe_call,
+    is_exec_output_error,
+    normalize_mcp_name,
+    ordered_exec_statuses,
+    parse_exec_js,
+)
 
 _SYSTEM_KEYS = {
     "openai_responses": "instructions",
@@ -28,54 +43,178 @@ def _arguments(value: object) -> object:
     return value
 
 
+type Calls = list[tuple[Block, bool]]
+
+
+def call_blocks(name: object, args: object, *, custom: bool = False) -> Calls:
+    tool = string(name)
+    if custom and tool == "exec" and isinstance(args, str):
+        ops = parse_exec_js(args)
+        share, extra = divmod(count_tokens(args), len(ops))
+        return [
+            (
+                Block(
+                    "tool_call",
+                    op.preview,
+                    "assistant",
+                    op.target_path,
+                    op.tool_name,
+                    op.args_key,
+                    token_count=share + (i < extra),
+                ),
+                op.is_file_read,
+            )
+            for i, op in enumerate(ops)
+        ]
+    args = args if custom else _arguments(args)
+    operation = describe_call(tool, args, content_text(args), "") if tool else None
+    return [
+        (
+            Block(
+                "tool_call",
+                args,
+                "assistant",
+                operation.target_path if operation else None,
+                operation.tool_name if operation else None,
+                operation.args_key
+                if operation
+                and operation.tool_name.rsplit(":", 1)[-1] == "exec_command"
+                else args,
+            ),
+            bool(operation and operation.is_file_read),
+        )
+    ]
+
+
+def result_blocks(
+    content: object, name: object, origins: Calls, error: bool, *, custom: bool = False
+) -> tuple[list[Block], list[Block]]:
+    text, images = split_images(content, "tool")
+    text = text_parts(text)
+    if not origins:
+        entry = Block(
+            "tool_result",
+            text,
+            "tool",
+            tool_name=string(name),
+            is_error=error or (custom and is_exec_output_error(text)),
+        )
+        return ([entry] if text != "" or not images else []), images
+
+    exec_call = origins[0][0].token_count is not None
+    tool = origins[0][0].tool_name or ""
+    inspect_status = custom or exec_call or tool.rsplit(":", 1)[-1] == "exec_command"
+    output = content_text(text)
+    size = len(origins)
+    share, extra = divmod(count_tokens(output) if output and exec_call else 0, size)
+    length, remainder = divmod(len(output), size)
+    # Only propagate a batch failure to a call if the result identifies that operation.
+    statuses = ordered_exec_statuses(text, size) if size > 1 else []
+    envelope_error = error or (inspect_status and is_exec_output_error(text))
+    unmapped_error = size > 1 and envelope_error and not any(statuses)
+    blocks = []
+    start = 0
+    for i, (origin, read) in enumerate(origins):
+        stop = start + length + (i < remainder)
+        failure = envelope_error if size == 1 else bool(statuses and statuses[i])
+        ambiguous_error = unmapped_error and i == 0
+        blocks.append(
+            Block(
+                "file_read" if read else "tool_result",
+                text
+                if size == 1
+                else text[i]
+                if statuses and isinstance(text, list)
+                else output[start:stop],
+                "tool",
+                origin.target_path,
+                origin.tool_name,
+                None if ambiguous_error else origin.args,
+                failure or ambiguous_error,
+                share + (i < extra) if exec_call else None,
+            )
+        )
+        start = stop
+    return blocks, images
+
+
+def _schema(tool: object) -> Block:
+    declaration = obj(obj(tool).get("function")) or obj(tool)
+    name = string(declaration.get("name")) or string(declaration.get("type"))
+    return Block(
+        "tool_schema", tool, tool_name=normalize_mcp_name(name) if name else None
+    )
+
+
+def response_context(entry: dict) -> list[Block] | None:
+    match entry.get("type"):
+        case "reasoning":
+            summary = entry.get("summary") or entry.get("content") or ""
+            return content_blocks("thinking", summary, "assistant")
+        case "additional_tools":
+            schemas = entry.get("tools", entry.get("tool_schema", entry))
+            return (
+                [_schema(tool) for tool in schemas]
+                if isinstance(schemas, list)
+                else [_schema(schemas)]
+            )
+    return None
+
+
 def prompt_blocks(provider: str, request: dict) -> list[tuple[tuple, Block]]:
     """Extract positioned text plus tool calls, results and declarations."""
     if provider not in MESSAGE_KEYS:
         return []
     blocks = []
-    calls: dict[str, deque[Block]] = defaultdict(deque)
+    calls: dict[str, deque[Calls]] = defaultdict(deque)
 
-    def call(position: tuple, name: object, args: object, call_id: object) -> None:
-        args = _arguments(args)
-        name, path = tool_details(name, args)
-        entry = Block("tool_call", args, "assistant", path, name, args)
+    def call(
+        position: tuple,
+        name: object,
+        args: object,
+        call_id: object,
+        *,
+        custom: bool = False,
+    ) -> None:
+        entries = call_blocks(name, args, custom=custom)
         identity = string(call_id)
-        if key := identity or name:
-            calls[key].append(entry)
-        blocks.append((("call", identity) if identity else position, entry))
+        if key := identity or string(name):
+            calls[key].append(entries)
+        at = ("call", identity) if identity else position
+        for i, (entry, _) in enumerate(entries):
+            blocks.append(((*at, i) if entry.token_count is not None else at, entry))
 
     def result(
-        position: tuple, content: object, name: object, call_id: object, error: bool
+        position: tuple,
+        content: object,
+        name: object,
+        call_id: object,
+        error: bool,
+        *,
+        custom: bool = False,
     ) -> None:
         identity = string(call_id)
         pending = calls.get(identity or string(name) or "")
-        origin = pending.popleft() if pending else None
-        if origin is not None:
-            origin.is_error |= error
-        path = origin.target_path if origin else None
-        entry = Block(
-            "file_read" if path else "tool_result",
-            text_parts(content),
-            "tool",
-            path,
-            origin.tool_name if origin else string(name),
-            is_error=error,
-        )
-        blocks.append((("result", identity) if identity else position, entry))
+        origins = pending.popleft() if pending else []
+        entries, images = result_blocks(content, name, origins, error, custom=custom)
+        at = ("result", identity) if identity else position
+        for i, entry in enumerate(entries):
+            if origins and (entry.args is not None or entry.token_count is None):
+                origins[i][0].is_error |= entry.is_error
+            blocks.append(((*at, i) if entry.token_count is not None else at, entry))
+        blocks.extend(((*at, "img", i), image) for i, image in enumerate(images))
 
     for wrapper in _array(request.get("tools")):
         declarations = _array(obj(wrapper).get("functionDeclarations"))
         for tool in declarations or [wrapper]:
-            declaration = obj(obj(tool).get("function")) or obj(tool)
-            name = string(declaration.get("name")) or string(declaration.get("type"))
             # Declaration order can change independently of its lifetime.
-            blocks.append(
-                (("schema", name), Block("tool_schema", tool, tool_name=name))
-            )
+            schema = _schema(tool)
+            blocks.append((("schema", schema.tool_name), schema))
 
     system = request.get(_SYSTEM_KEYS.get(provider, ""))
     if system is not None:
-        blocks.append((("system",), Block("msg", text_parts(system), "system")))
+        for i, block in enumerate(content_blocks("msg", system, "system")):
+            blocks.append((("system", i), block))
 
     for index, message in enumerate(messages(provider, request)):
         entry = obj(message)
@@ -83,12 +222,23 @@ def prompt_blocks(provider: str, request: dict) -> list[tuple[tuple, Block]]:
         kind = entry.get("type")
         position = ("message", index)
 
+        context = response_context(entry)
+        if context is not None:
+            for i, block in enumerate(context):
+                at = (
+                    ("schema", block.tool_name)
+                    if block.kind == "tool_schema"
+                    else (*position, i)
+                )
+                blocks.append((at, block))
+            continue
         if kind in ("function_call", "custom_tool_call"):
             call(
                 position,
                 entry.get("name"),
                 entry.get("arguments", entry.get("input")),
                 entry.get("call_id"),
+                custom=kind == "custom_tool_call",
             )
             continue
         if kind in ("function_call_output", "custom_tool_call_output"):
@@ -98,6 +248,7 @@ def prompt_blocks(provider: str, request: dict) -> list[tuple[tuple, Block]]:
                 entry.get("name"),
                 entry.get("call_id"),
                 entry.get("is_error") is True or entry.get("success") is False,
+                custom=kind == "custom_tool_call_output",
             )
             continue
 
@@ -155,6 +306,11 @@ def prompt_blocks(provider: str, request: dict) -> list[tuple[tuple, Block]]:
                     "error" in obj(output),
                 )
             elif part is not None:
-                blocks.append((at, Block("msg", data.get("text", part), role)))
+                text, images = split_images(part, role)
+                if text != "" or not images:
+                    blocks.append((at, Block("msg", obj(text).get("text", text), role)))
+                blocks.extend(
+                    ((*at, "img", i), image) for i, image in enumerate(images)
+                )
 
     return blocks

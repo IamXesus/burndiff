@@ -16,7 +16,7 @@ import {
   runOptionLabel,
   statNumber,
 } from "../format";
-import { COPY, type Lang, categoryLabel, formatRunsCount, stageLabel } from "../i18n";
+import { COPY, DASHBOARD, type Lang, categoryLabel, formatRunsCount, stageLabel } from "../i18n";
 
 interface Props {
   runs: Run[];
@@ -191,6 +191,8 @@ export function ComparePage({ runs, lang }: Props) {
 
   const aCost = cmp ? val(cmp.a, "cost_usd") : null;
   const bCost = cmp ? val(cmp.b, "cost_usd") : null;
+  const hasUnpriced = (statNumber(cmp?.a.unpriced_turns, "p90") ?? 0) > 0
+    || (statNumber(cmp?.b.unpriced_turns, "p90") ?? 0) > 0;
   const dCost = cmp ? val(cmp.delta, "cost_usd") : null;
 
   const aCache = cmp ? val(cmp.a, "cache_hit_percent") : null;
@@ -404,6 +406,7 @@ export function ComparePage({ runs, lang }: Props) {
 
   return (
     <>
+      <header className="screen-heading"><h1>{t.tabCompare}</h1></header>
       <section className="card">
         <div className="selector-row">
           <div className="selector-group">
@@ -503,6 +506,11 @@ export function ComparePage({ runs, lang }: Props) {
 
       {hasEnoughInScope && cmp ? (
         <>
+          {hasUnpriced && (
+            <p className="compare-pricing" role="status">
+              <span className="badge amber">{DASHBOARD[lang].partial}</span> {DASHBOARD[lang].unpriced}
+            </p>
+          )}
           <div className={verdictClass} data-verdict={verdict}>
             {verdict === "neutral" ? (
               lang === "ru" ? (

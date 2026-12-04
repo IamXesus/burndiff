@@ -23,7 +23,7 @@ from .capture import REQUEST_LIMIT, BoundedBytes, ResponseCapture
 from .ingest import ingest
 from .providers import route
 from .secrets import ScrubLogs, active_secrets, configure_logging, credentials
-from .tagger import tag_request
+from .tagger import parse_tags
 
 LOG = logging.getLogger("uvicorn.error.burndiff")
 TIMEOUT = httpx.Timeout(connect=15, read=None, write=30, pool=15)
@@ -135,7 +135,9 @@ def create_app(
     ) -> Response:
         timestamp = datetime.now(UTC)
         try:
-            path, headers, tags = tag_request(raw_path, request.headers.raw)
+            path, headers, tags, explicit_keys = parse_tags(
+                raw_path, request.headers.raw
+            )
             provider_route = route(unquote_to_bytes(path).decode("utf-8"))
         except (ValueError, UnicodeError):
             return Response("Invalid tagged route", status_code=400)
@@ -222,6 +224,8 @@ def create_app(
                         request.headers.get("content-encoding", ""),
                         capture,
                         secrets,
+                        explicit_keys,
+                        request.headers.get("x-codex-window-id"),
                     )
             except Exception:  # noqa: BLE001 - analytics must not affect the client
                 LOG.warning("Could not save proxy trace for %s", provider)

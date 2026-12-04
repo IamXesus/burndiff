@@ -1,5 +1,6 @@
 """Static USD prices per million tokens, without network lookups."""
 
+import json
 import os
 import re
 import tomllib
@@ -19,6 +20,27 @@ class Price:
     cache_write_5m: float
     cache_write_1h: float
     output: float
+
+
+@dataclass
+class CostAccumulator:
+    turns: int = 0
+    cost_usd: float | None = 0.0
+    unpriced_turns: int = 0
+    cost_partial: bool = False
+
+    def add_cost(self, cost: float | None, *, turns: int = 1) -> None:
+        """Add the known cost for one or more turns, or count them as unpriced."""
+        if not turns:
+            return
+        self.turns += turns
+        if cost is None:
+            self.unpriced_turns += turns
+            if self.unpriced_turns == self.turns:
+                self.cost_usd = None
+        else:
+            self.cost_usd = (self.cost_usd or 0.0) + cost
+        self.cost_partial = 0 < self.unpriced_turns < self.turns
 
 
 PRICES = {
@@ -95,6 +117,8 @@ _SUFFIX = re.compile(
     r"(?:-(?:\d{4}-\d{2}-\d{2}|\d{8}|(?:preview|exp)-\d{2}-\d{2})(?:-v\d+:\d+)?"
     r"|@\d{8}|-v\d+:\d+|[-:](?:low|medium|high|xhigh|max|thinking|latest|preview))$"
 )
+_LOCAL_PRICE = Price(0, 0, 0, 0, 0)
+_LOCAL_MODEL = re.compile(r"^(?:qwen|redhatai/|ollama/|vllm/|local/)|-nvfp4$|-oq4")
 
 
 def _normalize(model: str | None) -> str:
@@ -137,7 +161,9 @@ def _built_in_price(name: str, input_tokens: int) -> Price | None:
         threshold, price = _LONG_CONTEXT[name]
         if input_tokens > threshold:
             return price
-    return PRICES.get(name)
+    if name in PRICES:
+        return PRICES[name]
+    return _LOCAL_PRICE if _LOCAL_MODEL.search(name) else None
 
 
 def _parse_price(fields: dict) -> Price:
@@ -160,11 +186,20 @@ def _parse_price(fields: dict) -> Price:
 def load_pricing() -> PricingCatalog:
     """Read one offline snapshot, falling back to built-ins for invalid files."""
     try:
-        path = Path(
-            os.environ.get("BURNDIFF_PRICING_PATH") or "~/.burndiff/pricing.toml"
+        override = os.environ.get("BURNDIFF_PRICING_PATH")
+        if override:
+            content = Path(override).expanduser().read_text(encoding="utf-8-sig")
+        else:
+            directory = Path("~/.burndiff").expanduser()
+            try:
+                content = (directory / "pricing.json").read_text(encoding="utf-8-sig")
+            except FileNotFoundError:
+                content = (directory / "pricing.toml").read_text(encoding="utf-8-sig")
+        data = (
+            json.loads(content)
+            if content.lstrip().startswith("{")
+            else tomllib.loads(content)
         )
-        with path.expanduser().open("rb") as stream:
-            data = tomllib.load(stream)
         models = {
             _normalize(name): _parse_price(fields)
             for name, fields in data.get("models", {}).items()
@@ -183,6 +218,7 @@ def load_pricing() -> PricingCatalog:
         KeyError,
         AttributeError,
         OverflowError,
+        RecursionError,
     ):
         models, aliases = {}, {}
     return PricingCatalog(MappingProxyType(models), MappingProxyType(aliases))

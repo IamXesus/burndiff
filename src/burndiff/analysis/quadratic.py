@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import accumulate, groupby
 
+from burndiff.ir.classify import explicit_run_key, identity
 from burndiff.ir.repo import Repository
 from burndiff.ir.scrub import REDACTED, content_text
 from burndiff.ir.tokens import count_tokens
@@ -24,11 +25,30 @@ from .prompt import prompt_blocks
 
 TOOL_OUTPUTS = {"tool_result", "file_read"}
 DEFAULT_STAGE = "default"
+TURN_IDENTITY_SQL = """
+    r.source, t.source_turn_id,
+    json_extract(r.meta_json, '$.live') AS live_source,
+    json_extract(t.meta_json, '$.provider_response_id') AS provider_response_id,
+    COALESCE(json_extract(t.meta_json, '$.turn_id'),
+             json_extract(t.meta_json, '$.context_id')) AS legacy_context_id
+"""
 TURN_CONTEXT_SQL = """
     COALESCE(json_extract(t.meta_json, '$.tags.stage'),
              json_extract(r.meta_json, '$.tags.stage'), ?) AS stage,
     COALESCE(json_extract(t.meta_json, '$.cache_write_1h_tokens'), 0) AS cache_write_1h,
     json_extract(t.meta_json, '$.latency_ms') AS latency_ms
+"""
+WORKFLOW_RUNS_SQL = """
+    SELECT r.id, r.source, r.source_key, r.label, r.created_at, r.meta_json,
+           json_extract(r.meta_json, '$.kandev_task_id') AS kandev_task_id,
+           json_extract(r.meta_json, '$.run_kind') AS run_kind,
+           COALESCE(json_extract(r.meta_json, '$.label_priority'), 0) AS label_priority,
+           COALESCE(json_extract(r.meta_json, '$.tags'), (
+               SELECT json_extract(t.meta_json, '$.tags')
+               FROM sessions AS s JOIN turns AS t ON t.session_id = s.id
+               WHERE s.run_id = r.id ORDER BY s.id, t.turn_index LIMIT 1
+           )) AS tags
+    FROM runs AS r WHERE r.completed_at IS NOT NULL OR r.source = 'proxy'
 """
 
 
@@ -39,6 +59,9 @@ class WorkflowRun:
     source: str
     flow: str | None
     version: str | None
+    sources: tuple[str, ...] = ()
+    run_kind: str | None = None
+    kandev_task_id: str | None = None
 
     @property
     def id(self) -> int:
@@ -47,29 +70,21 @@ class WorkflowRun:
 
 def workflow_runs(conn: sqlite3.Connection) -> list[WorkflowRun]:
     """Group stage-scoped rows by their workflow run identity."""
-    rows = conn.execute(
-        """
-        SELECT r.id, r.source, r.source_key, r.label,
-               COALESCE(json_extract(r.meta_json, '$.tags'), (
-                   SELECT json_extract(t.meta_json, '$.tags')
-                   FROM sessions AS s JOIN turns AS t ON t.session_id = s.id
-                   WHERE s.run_id = r.id ORDER BY s.id, t.turn_index LIMIT 1
-               )) AS tags
-        FROM runs AS r WHERE r.completed_at IS NOT NULL OR r.source = 'proxy'
-        ORDER BY r.id
-        """
-    )
+    return group_workflow_runs(conn.execute(f"{WORKFLOW_RUNS_SQL} ORDER BY r.id"))
+
+
+def group_workflow_runs(rows) -> list[WorkflowRun]:
     groups = defaultdict(list)
     for row in rows:
         tags = json.loads(row["tags"] or "{}")
         flow, version, run = (tags.get(name) for name in ("flow", "ver", "run"))
         key = row["id"]
-        if row["source"] == "proxy":
-            if flow and version and run:
-                scope = {k: v for k, v in tags.items() if k != "session"}
-                # Redacted tags cannot always establish that two captures share a run.
-                if _digest(content_text(scope)) == row["source_key"]:
-                    key = ("proxy", flow, version, run)
+        if task_id := identity(row["kandev_task_id"]):
+            key = ("kandev", task_id)
+        elif row["source"] == "proxy":
+            # Redacted tags cannot always establish that two captures share a run.
+            if flow and version and run and explicit_run_key(tags) == row["source_key"]:
+                key = ("proxy", flow, version, run)
         elif all(
             isinstance(tag, str) and tag.strip() and REDACTED not in tag
             for tag in (flow, version, run)
@@ -79,13 +94,52 @@ def workflow_runs(conn: sqlite3.Connection) -> list[WorkflowRun]:
     return [
         WorkflowRun(
             tuple(row["id"] for row, _, _ in group),
-            group[0][0]["label"],
+            max(group, key=lambda member: member[0]["label_priority"])[0]["label"],
             group[0][0]["source"],
             group[0][1],
             group[0][2],
+            tuple(sorted({row["source"] for row, _, _ in group})),
+            "kandev"
+            if isinstance(key, tuple) and key[0] == "kandev"
+            else group[0][0]["run_kind"],
+            key[1] if isinstance(key, tuple) and key[0] == "kandev" else None,
         )
-        for group in groups.values()
+        for key, group in groups.items()
     ]
+
+
+def run_turn_pairs(turns) -> dict[int, int]:
+    """Map confirmed Codex copies to their canonical archived turn IDs."""
+    turns = sorted(turns, key=lambda row: (row["session_id"], row["turn_index"]))
+    captured = defaultdict(deque)
+    for row in turns:
+        if (
+            row["source"] == "proxy"
+            and row["provider"] == "openai_responses"
+            and row["req_blob_id"] is not None
+            and (response_id := identity(row["source_turn_id"]))
+        ):
+            captured[response_id].append(row["id"])
+    pairs = {}
+    for row in turns:
+        if row["source"] == "codex":
+            response_id = identity(row["provider_response_id"])
+            if (
+                not response_id
+                and not row["live_source"]
+                and row["source_turn_id"] != row["legacy_context_id"]
+            ):
+                # Older imports used the provider ID when it was present.
+                response_id = identity(row["source_turn_id"])
+            if response_id and captured[response_id]:
+                pairs[row["id"]] = captured[response_id].popleft()
+    return pairs
+
+
+def dedupe_run_turns(rows) -> list[sqlite3.Row]:
+    turns = list(rows)
+    pairs = run_turn_pairs(turns)
+    return [row for row in turns if row["id"] not in pairs]
 
 
 @dataclass
@@ -109,6 +163,8 @@ class BlockBurn:
     run_percent: float = 0
     cost_known: bool = True
     turns_alive: int = 0
+    from_exec: bool = False
+    content_hash: str | None = None
 
     @property
     def category(self) -> str:
@@ -164,23 +220,27 @@ def _digest(text: str) -> str:
 def _lifetimes(
     repo: Repository,
     turns: list[dict],
-    source: str,
+    boundaries: list[int],
 ) -> list[BlockBurn]:
     positions = {turn["turn_index"]: i for i, turn in enumerate(turns)}
     indices = list(positions)
-    boundaries = [turn["turn_index"] for turn in turns if turn["is_compaction"]]
-    archived = source in ("proxy", "demo")
+    by_id = {turn["id"]: turn for turn in turns}
     active: dict[tuple, BlockBurn] = {}
     seen_events: dict[tuple, BlockBurn] = {}
     blocks = []
     restored = set()
+    previous = -1
 
     for turn in turns:
-        if turn["is_compaction"] or not (archived and turn["req_blob_id"] is not None):
+        archived = turn["source"] in ("proxy", "demo")
+        index = turn["turn_index"]
+        if bisect_right(boundaries, index) > bisect_right(boundaries, previous) or not (
+            archived and turn["req_blob_id"] is not None
+        ):
             active.clear()
+        previous = index
         if not (archived and turn["req_blob_id"] is not None):
             continue
-        index = turn["turn_index"]
         request = json.loads(repo.read_blob(turn["req_blob_id"]))
         restored.add(turn["id"])
         current = {}
@@ -194,7 +254,11 @@ def _lifetimes(
             key = identity, occurrences[identity]
             occurrences[identity] += 1
             existing = active.get(key)
-            event = position if position[0] in ("call", "result") else None
+            event = (
+                position  # Includes the operation or image index for an exec.
+                if position[0] in ("call", "result")
+                else None
+            )
             if existing is None:
                 existing = BlockBurn(
                     turn["session_id"],
@@ -208,7 +272,16 @@ def _lifetimes(
                     block.is_error,
                     replayed_event=event in seen_events,
                     first_seen_turn=index,
-                    direct_tokens=count_tokens(text) if text else 0,
+                    direct_tokens=(
+                        block.token_count
+                        if block.token_count is not None
+                        else count_tokens(text)
+                        if text
+                        else 0
+                    ),
+                    from_exec=block.kind == "tool_call"
+                    and block.token_count is not None,
+                    content_hash=identity[3],
                 )
                 blocks.append(existing)
                 if event is not None:
@@ -225,18 +298,21 @@ def _lifetimes(
         text = repo.read_blob(blob_id).decode()
         return count_tokens(text) if text else 0
 
+    placeholders = ", ".join("?" for _ in by_id)
     stored = repo.conn.execute(
-        """
+        f"""
         SELECT b.* FROM blocks AS b JOIN turns AS t ON b.turn_id = t.id
-        WHERE t.session_id = ? ORDER BY t.turn_index, b.block_index
+        WHERE b.turn_id IN ({placeholders}) ORDER BY t.turn_index, b.block_index
         """,
-        (turns[0]["session_id"],),
+        tuple(by_id),
     )
     pending = defaultdict(deque)
     for row in stored:
         if row["turn_id"] in restored:
             continue
         first = row["first_seen_turn"]
+        if first not in positions:
+            continue
         boundary = bisect_right(boundaries, first)
         stop = (
             boundaries[boundary]
@@ -244,7 +320,7 @@ def _lifetimes(
             else turns[-1]["turn_index"] + 1
         )
         end = indices[bisect_left(indices, stop) - 1]
-        if archived:
+        if by_id[row["turn_id"]]["source"] in ("proxy", "demo"):
             end = min(end, row["last_seen_turn"])
         n = row["token_count"]
         if n is None:
@@ -263,6 +339,9 @@ def _lifetimes(
             first_seen_turn=first,
             last_seen_turn=end,
             direct_tokens=max(0, n),
+            # Only expanded exec calls supply an allocated call-token count.
+            from_exec=row["kind"] == "tool_call" and row["token_count"] is not None,
+            content_hash=row["content_hash"],
         )
         key = block.tool_name, block.args_hash
         if block.kind == "tool_call" and block.tool_name:
@@ -317,7 +396,11 @@ def _attribute(
 
 
 def analyze_run(
-    conn: sqlite3.Connection, run: WorkflowRun, catalog: PricingCatalog | None = None
+    conn: sqlite3.Connection,
+    run: WorkflowRun,
+    catalog: PricingCatalog | None = None,
+    *,
+    turn_ids: set[int] | None = None,
 ) -> RunBurn:
     if catalog is None:
         catalog = load_pricing()
@@ -328,7 +411,8 @@ def analyze_run(
                t.input_tokens, t.output_tokens, t.cached_read_tokens, t.cache_write_tokens,
                t.usage_source, t.cost_usd, t.is_compaction, t.req_blob_id, t.cache_bust_confirmed,
                t.cache_bust_reason, t.cache_bust_jsonpath, t.cache_bust_wasted_tokens,
-               t.cache_bust_cost_usd, s.is_sidechain, {TURN_CONTEXT_SQL}
+               t.cache_bust_cost_usd, s.is_sidechain, {TURN_CONTEXT_SQL}, {TURN_IDENTITY_SQL},
+               CAST(json_extract(t.meta_json, '$.status_code') AS INTEGER) AS status_code
         FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
         JOIN runs AS r ON r.id = s.run_id
         WHERE s.run_id IN ({placeholders}) ORDER BY s.id, t.turn_index
@@ -338,16 +422,24 @@ def analyze_run(
     repo = Repository(conn)
     sessions = []
     flamegraph = FlameNode(run.label)
-    for session_id, group in groupby(rows, key=lambda row: row["session_id"]):
+    for session_id, group in groupby(
+        dedupe_run_turns(rows), key=lambda row: row["session_id"]
+    ):
+        session_rows = list(group)
         turns = [
             dict(
                 row,
                 cost_usd=resolve_turn_cost(row, catalog),
                 cache_bust_cost_usd=resolve_bust_cost(row, catalog),
             )
-            for row in group
+            for row in session_rows
+            if turn_ids is None or row["id"] in turn_ids
         ]
-        blocks = _lifetimes(repo, turns, run.source)
+        if not turns:
+            continue
+        # A filtered-out compaction still ends the lifetime of earlier blocks.
+        boundaries = [row["turn_index"] for row in session_rows if row["is_compaction"]]
+        blocks = _lifetimes(repo, turns, boundaries)
         _attribute(turns, blocks, catalog)
         session = SessionBurn(session_id, bool(turns[0]["is_sidechain"]), turns, blocks)
         sessions.append(session)

@@ -1,8 +1,8 @@
 """Link and persist a completed proxy trace in the canonical IR."""
 
-import hashlib
 import json
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +15,12 @@ from burndiff.analysis.cache_diff import (
     messages,
 )
 from burndiff.analysis.pricing import PricingCatalog, cost_usd, load_pricing
+from burndiff.ir.classify import (
+    Classification,
+    classify_proxy_request,
+    digest,
+    explicit_run_key,
+)
 from burndiff.ir.db import connect
 from burndiff.ir.models import Block, Session, Turn, Usage
 from burndiff.ir.repo import Repository
@@ -23,95 +29,183 @@ from burndiff.ir.scrub import content_text
 from .capture import REQUEST_LIMIT, BoundedBytes, DecodedBody, ResponseCapture
 from .providers import anthropic_ttl, estimate_chat, json_object
 from .secrets import clean
+from .tagger import DEFAULT_TAGS
 
-
-def _digest(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()
+_HISTORY = """
+    SELECT t.*, s.source_session_id, s.is_sidechain, r.id AS run_id,
+           r.source_key AS run_key, r.meta_json AS run_meta
+    FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
+    JOIN runs AS r ON r.id = s.run_id
+    WHERE r.source = 'proxy'
+"""
 
 
 def _previous(
-    conn: sqlite3.Connection,
-    run_id: int,
-    explicit: str | None,
-    turn: Turn,
-    response_id: str | None,
-    hashes: list[str],
+    conn: sqlite3.Connection, turn: Turn, classification: Classification, run_key: str
 ) -> tuple[sqlite3.Row | None, bool]:
-    select = """
-        SELECT t.*, s.source_session_id
-        FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
-        WHERE s.run_id = ?
-    """
-    if explicit:
+    session = classification.session_key
+    provider = turn.provider
+    if session:
+        recover_kandev = classification.run_kind == "thread" and not session.startswith(
+            "tag:"
+        )
         return conn.execute(
-            select + "AND s.source_session_id = ? ORDER BY t.turn_index DESC LIMIT 1",
-            (run_id, explicit),
+            _HISTORY
+            + """
+            AND s.source_session_id = ?
+            AND (r.source_key = ? OR
+                 (? AND json_extract(r.meta_json, '$.run_kind') = 'kandev'))
+            ORDER BY (r.source_key = ?) DESC, t.id DESC LIMIT 1
+            """,
+            (session, run_key, recover_kandev, run_key),
         ).fetchone(), False
 
-    candidates = conn.execute(select + "AND t.provider = ?", (run_id, turn.provider))
+    if response_id := classification.previous_response_id:
+        rows = conn.execute(
+            _HISTORY
+            + """
+            AND t.provider = ? AND json_extract(t.meta_json, '$.response_id_hash') = ?
+            AND (r.source_key = ? OR
+                 (? AND json_extract(r.meta_json, '$.run_kind') != 'tagged'))
+            ORDER BY t.id DESC
+            """,
+            (
+                provider,
+                digest(response_id),
+                run_key,
+                classification.run_kind == "background",
+            ),
+        )
+        best = rows.fetchone()
+        if best and any(row["session_id"] != best["session_id"] for row in rows):
+            return None, True
+        return best, False
+
+    hashes = turn.meta["message_lineage_hashes"]
+    if len(hashes) < 2:
+        return None, False
+    rows = conn.execute(
+        _HISTORY + "AND r.source_key = ? AND t.provider = ? ORDER BY t.id DESC",
+        (run_key, provider),
+    )
     best = None
     depth = 0
     ambiguous = False
-    response_key = _digest(response_id) if response_id else None
-    for row in candidates:
+    for row in rows:
         meta = json.loads(row["meta_json"] or "{}")
-        if response_key:
-            if meta.get("response_id_hash") != response_key:
-                continue
-            if best is not None:
-                return None, True
-            best = row
-            continue
-
         prefix = meta.get("message_lineage_hashes", [])
         size = len(prefix)
-        if depth <= size < len(hashes) and size and prefix == hashes[:size]:
+        equal_retry = classification.run_kind != "tagged" and size == len(hashes) > 1
+        if (
+            depth <= size
+            and size
+            and (size < len(hashes) or equal_retry)
+            and prefix == hashes[:size]
+        ):
             if size > depth:
                 best, depth, ambiguous = row, size, False
-            else:
+            elif row["session_id"] != best["session_id"]:
                 ambiguous = True
     return (None if ambiguous else best), ambiguous
 
 
-def _store(
+def _sidechain(
+    conn: sqlite3.Connection, run_id: int, classification: Classification, turn: Turn
+) -> bool:
+    session = classification.session_key
+    if not (
+        turn.model == "gpt-5.6-luna"
+        and session
+        and session.startswith("pck:")
+        and classification.kandev_session_id
+    ):
+        return False
+    return (
+        conn.execute(
+            """
+        SELECT 1 FROM sessions AS s JOIN turns AS t ON t.session_id = s.id
+        WHERE s.run_id = ? AND s.is_sidechain = 0
+          AND s.source_session_id LIKE 'pck:%' AND s.source_session_id != ?
+          AND t.model != 'gpt-5.6-luna'
+          AND json_extract(t.meta_json, '$.kandev_session_id') = ?
+        LIMIT 1
+        """,
+            (run_id, session, classification.kandev_session_id),
+        ).fetchone()
+        is not None
+    )
+
+
+def place_turn(
     repo: Repository,
-    tags: dict[str, str],
     turn: Turn,
+    classification: Classification,
+    run_key: str,
     request: dict | None,
-    response_id: str | None,
-    hashes: list[str],
-    catalog: PricingCatalog | None = None,
-) -> None:
-    scope = {k: v for k, v in tags.items() if k != "session"}
-    explicit = "tag:" + _digest(tags["session"]) if "session" in tags else None
+    read_request: Callable[[sqlite3.Row], dict | None],
+    catalog: PricingCatalog,
+) -> int:
+    """Assign a turn and compare its cache with the chosen predecessor."""
     conn = repo.conn
-    with conn:
-        # Keep predecessor selection and the adjacent turn insertion serialized
-        # across processes using the same SQLite file.
-        conn.execute("BEGIN IMMEDIATE")
-        run = repo.upsert_run(
-            "proxy", _digest(content_text(scope)), turn.meta["tags"]["run"]
+    previous, ambiguous = _previous(conn, turn, classification, run_key)
+    meta = turn.meta
+    if ambiguous:
+        meta["lineage_ambiguous"] = True
+
+    run_meta = {"run_kind": classification.run_kind}
+    if classification.run_kind == "tagged":
+        run_meta["tags"] = DEFAULT_TAGS | {
+            key: meta["tags"][key]
+            for key in meta["explicit_keys"]
+            if key in DEFAULT_TAGS
+        }
+    if classification.kandev_task_id and classification.run_kind == "kandev":
+        run_meta["kandev_task_id"] = classification.kandev_task_id
+    if previous is not None and previous["run_key"] != run_key:
+        run_id = previous["run_id"]
+        run_meta = json.loads(previous["run_meta"] or "{}")
+    else:
+        run_id = repo.upsert_run("proxy", run_key, classification.label, meta=run_meta)[
+            "id"
+        ]
+    if classification.label_priority and run_meta.get("run_kind") == "kandev":
+        repo.upgrade_run_label(
+            run_id, classification.label, classification.label_priority
         )
-        previous, ambiguous = _previous(
-            conn, run["id"], explicit, turn, response_id, hashes
+
+    meta["run_kind"] = run_meta.get("run_kind", classification.run_kind)
+    meta["is_single_turn"] = classification.is_single_turn and previous is None
+    prior_meta = json.loads(previous["meta_json"] or "{}") if previous else {}
+    for key in ("kandev_task_id", "kandev_session_id"):
+        if value := getattr(classification, key) or prior_meta.get(key):
+            meta[key] = value
+    meta["tags"]["stage"] = classification.stage or prior_meta.get("tags", {}).get(
+        "stage", "default"
+    )
+    if previous is not None:
+        meta["previous_turn_id"] = previous["id"]
+        turn.session = Session(
+            previous["source_session_id"], bool(previous["is_sidechain"])
         )
-        if ambiguous:
-            turn.meta["lineage_ambiguous"] = True
-        if previous is not None:
-            turn.meta["previous_turn_id"] = previous["id"]
-            turn.session = Session(previous["source_session_id"])
-            # A branch can refer to an older call. Always append to its session.
-            turn.turn_index = conn.execute(
-                "SELECT MAX(turn_index) + 1 FROM turns WHERE session_id = ?",
-                (previous["session_id"],),
-            ).fetchone()[0]
-            prev_request = None
-            if (
-                previous["req_blob_id"] is not None
-                and previous["provider"] == turn.provider
-            ):
-                prev_request = json_object(repo.read_blob(previous["req_blob_id"]))
-            prev_meta = json.loads(previous["meta_json"] or "{}")
+        turn.turn_index = conn.execute(
+            "SELECT MAX(turn_index) + 1 FROM turns WHERE session_id = ?",
+            (previous["session_id"],),
+        ).fetchone()[0]
+        if turn.provider == previous["provider"]:
+            old_window = prior_meta.get("codex_window_id")
+            window = meta.get("codex_window_id")
+            old_length = prior_meta.get("input_length")
+            length = classification.input_length
+            if turn.provider == "openai_responses":
+                turn.is_compaction |= bool(
+                    (old_window and window and old_window != window)
+                    or (
+                        old_length is not None
+                        and old_length >= 10
+                        and length is not None
+                        and length * 2 < old_length
+                    )
+                )
             analyze_cache(
                 turn,
                 PreviousCall(
@@ -123,18 +217,43 @@ def _store(
                         previous["usage_source"],
                     ),
                     previous["timestamp"],
-                    prev_request,
-                    prev_meta.get("cache_ttl_seconds"),
+                    read_request(previous),
+                    prior_meta.get("cache_ttl_seconds"),
                     bool(previous["is_compaction"]),
                 ),
                 request,
                 catalog=catalog,
             )
-        elif explicit:
-            turn.session = Session(explicit, started_at=turn.timestamp)
+    elif classification.session_key:
+        turn.session = Session(
+            classification.session_key,
+            _sidechain(conn, run_id, classification, turn),
+            turn.timestamp,
+        )
+    return run_id
+
+
+def _store(
+    repo: Repository,
+    turn: Turn,
+    request: dict | None,
+    classification: Classification,
+    run_key: str,
+    catalog: PricingCatalog,
+) -> None:
+    def read_request(row: sqlite3.Row) -> dict | None:
+        blob_id = row["req_blob_id"]
+        return json_object(repo.read_blob(blob_id)) if blob_id is not None else None
+
+    with repo.conn:
+        # Keep predecessor selection and the adjacent turn insertion serialized.
+        repo.conn.execute("BEGIN IMMEDIATE")
+        run_id = place_turn(
+            repo, turn, classification, run_key, request, read_request, catalog
+        )
         if request is not None:
             turn.req_blob_id = repo.store_blob(request)
-        repo.write_turns(run["id"], [turn])
+        repo.write_turns(run_id, [turn])
 
 
 def ingest(
@@ -148,6 +267,8 @@ def ingest(
     request_encoding: str,
     capture: ResponseCapture,
     secrets: tuple[str, ...],
+    explicit_keys: set[str],
+    codex_window_id: str | None,
 ) -> None:
     decoded = BoundedBytes(REQUEST_LIMIT)
     decoder = DecodedBody(request_encoding, decoded.add)
@@ -186,8 +307,11 @@ def ingest(
             or not capture.decoder.complete(),
         }
     )
+    meta["explicit_keys"] = sorted(explicit_keys)
+    if codex_window_id:
+        meta["codex_window_id"] = clean(codex_window_id, secrets)
     if capture.usage.response_id:
-        meta["response_id_hash"] = _digest(capture.usage.response_id)
+        meta["response_id_hash"] = digest(capture.usage.response_id)
     blocks = []
     if safe_request is not None:
         history = messages(provider, safe_request)
@@ -196,33 +320,33 @@ def ingest(
     if response:
         blocks.append(Block("response", clean(response, secrets), role="assistant"))
     catalog = load_pricing()
+    safe_model = clean(model, secrets)
+    explicit_tags = {key: meta["tags"][key] for key in explicit_keys}
+    # Explicit session IDs are hashed before redaction to preserve their identity.
+    if "session" in explicit_tags:
+        explicit_tags["session"] = tags["session"]
+    classification = classify_proxy_request(
+        provider, {**(safe_request or {}), "model": safe_model}, explicit_tags
+    )
+    run_key = (
+        explicit_run_key(tags)
+        if classification.run_kind == "tagged"
+        else classification.run_key
+    )
+    if safe_request is not None:
+        meta["input_length"] = classification.input_length
     turn = Turn(
         Session(str(uuid4()), started_at=timestamp.isoformat()),
         0,
         provider,
         source_turn_id=clean(capture.usage.response_id, secrets),
         timestamp=timestamp.isoformat(),
-        model=clean(model, secrets),
-        is_compaction=provider == "openai_responses"
-        and any(
-            isinstance(item, dict) and item.get("type") == "compaction"
-            for item in messages(provider, request or {})
-        ),
+        model=safe_model,
+        is_compaction=classification.has_compaction_item,
         usage=usage,
         blocks=blocks,
         meta=meta,
         cost_usd=cost_usd(model, usage, meta.get("cache_write_1h_tokens", 0), catalog),
     )
-    previous_response_id = (request or {}).get("previous_response_id")
     with closing(connect(db)) as conn:
-        _store(
-            Repository(conn),
-            tags,
-            turn,
-            safe_request,
-            previous_response_id
-            if provider == "openai_responses" and isinstance(previous_response_id, str)
-            else None,
-            hashes,
-            catalog,
-        )
+        _store(Repository(conn), turn, safe_request, classification, run_key, catalog)

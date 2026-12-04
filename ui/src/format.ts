@@ -174,3 +174,19 @@ export function extractFlameStages(root: FlameNode | undefined): FlameStageItem[
   }
   return result;
 }
+
+export function fmtDate(value: string | null | undefined, lang: Lang, withTime = true): string {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.valueOf())) return "—";
+  return new Intl.DateTimeFormat(lang, {
+    month: "short", day: "numeric", ...(withTime ? { hour: "2-digit", minute: "2-digit" } : {}),
+  }).format(date);
+}
+
+export function fmtDuration(ms: number | null | undefined, lang: Lang): string {
+  if (ms == null) return "—";
+  return ms < 1000
+    ? `${fmtInt(ms, lang)} ${lang === "ru" ? "мс" : "ms"}`
+    : `${new Intl.NumberFormat(lang, { maximumFractionDigits: 2 }).format(ms / 1000)} ${lang === "ru" ? "с" : "s"}`;
+}

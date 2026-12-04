@@ -1,8 +1,8 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "./App";
-import type { Comparison, Metrics, RunDetail, TimelineTurn, TurnCacheDiff } from "./api";
+import type { Comparison, Metrics, Overview, RunDetail, RunSummary, TimelineTurn, Trace, TraceNode, TurnCacheDiff } from "./api";
 
 const baseMetrics: Metrics = {
   total_tokens: 28650,
@@ -251,227 +251,126 @@ test("toggles Dark/Light theme and EN/RU language and persists to localStorage",
   expect(window.localStorage.getItem("burndiff-theme")).toBe("dark");
 });
 
-test("renders 4-segment bar with cache_write_tokens summing to 14,160 and distinguishes null vs $0.00", async () => {
-  const zeroCostTurn = makeTurn({
-    id: 1,
-    run_turn_number: 1,
-    turn_index: 0,
-    input_tokens: 14000,
-    cached_read_tokens: 0,
-    cache_write_tokens: 8000,
-    uncached_tokens: 6000,
-    output_tokens: 160,
-    cost_usd: 0.0,
-  });
-  const unknownCostTurn = makeTurn({
-    id: 2,
-    run_turn_number: 2,
-    turn_index: 1,
-    model: "synthetic-unknown",
-    input_tokens: 1000,
-    cached_read_tokens: 500,
-    cache_write_tokens: 0,
-    uncached_tokens: 500,
-    output_tokens: 100,
-    cost_usd: null,
-  });
-
-  const runWithNull: RunDetail = {
-    ...baseRun,
-    metrics: { ...baseMetrics, cost_usd: null, cache_busts_count: 0 },
-    waste_summary: { tokens: 11000, cost_usd: null },
-    budget_breakdown: { ...baseRun.budget_breakdown, bust_budget_cost_usd: null },
-    culprits: [{ ...baseRun.culprits[0], quadratic_cost_usd: null }],
-    findings: {
-      ...baseRun.findings,
-      tool_output_explosion: [
-        { ...baseRun.findings.tool_output_explosion[0], saved_cost_usd: null },
-      ],
-    },
+function toOverview(run: RunSummary): Overview {
+  return {
+    totals: { ...run, runs: 1 },
+    timeseries: [{ ...run, timestamp: "2026-01-01T00:00:00Z" }],
+    top_runs: [run],
+    problem_runs: [run],
+    facets: { sources: run.sources, models: run.models },
+    waste_summary: { tokens: 11000, cost_usd: 0.036, cost_partial: false, unpriced_turns: 0 },
   };
+}
 
+function listed(run: RunDetail = baseRun): RunSummary {
+  return {
+    ...run,
+    ...run.metrics,
+    ...run.budget_breakdown,
+    models: ["claude-sonnet-4"], stages: Object.keys(run.stages), sources: [run.source],
+    cache_bust_wasted_tokens: run.metrics.cache_bust_wasted_tokens ?? 0,
+    sessions_count: run.sessions.length, unpriced_turns: 0, cost_partial: false,
+    run_kind: "tagged", kandev_task_id: null, is_single_turn: false,
+    started_at: "2026-01-01T00:00:00Z", last_turn_at: "2026-01-01T04:00:00Z",
+  };
+}
+
+function traceOf(run: RunDetail, turns: TimelineTurn[]): Trace {
+  const groups = new Map<number, TraceNode[]>();
+  for (const turn of turns) {
+    const node: TraceNode = {
+      id: `turn:${turn.id}`, type: "turn", turn_id: turn.id, label: String(turn.turn_index + 1),
+      model: turn.model, cache_bust: turn.cache_bust_confirmed === 1,
+      total_tokens: turn.input_tokens + turn.output_tokens, cost_usd: turn.cost_usd,
+      offset_ms: turn.run_turn_number * 100, duration_ms: 50, children: [],
+    };
+    const nodes = groups.get(turn.session_id) ?? [];
+    groups.set(turn.session_id, [...nodes, node]);
+  }
+  return {
+    ...run, sources: [run.source],
+    waste_summary: { ...run.waste_summary, cost_partial: false, unpriced_turns: 0 },
+    root: { id: `run:${run.id}`, label: run.label, type: "task", turns: turns.length,
+      duration_ms: 800, children: [{
+        id: "stage:review", type: "stage", label: "review", children:
+          [...groups].map(([id, children]) => ({ id: `session:${id}`, type: "session", label: String(id), children })),
+      }] },
+  };
+}
+
+const FILTERS = "period=all&hide_noise=true";
+
+test("breaks tokens into four non-overlapping buckets and opens a run from Overview", async () => {
+  const run = { ...listed(), total_tokens: 14160, cached_tokens: 0, uncached_non_bust_tokens: 6000,
+    bust_budget_tokens: 8000, output_tokens: 160, cost_partial: true };
+  const turn = makeTurn({ id: 1, cost_usd: 0 });
   mockApi({
-    "/api/runs": [runWithNull],
-    "/api/runs/1": runWithNull,
-    "/api/runs/1/timeline": { run_id: 1, turns: [zeroCostTurn, unknownCostTurn] },
-    "/api/turns/1/cache-diff": makeDiff(zeroCostTurn),
-    "/api/turns/2/cache-diff": makeDiff(unknownCostTurn),
+    "/api/runs": [run],
+    [`/api/overview?${FILTERS}`]: toOverview(run),
+    "/api/runs/1/trace": traceOf(baseRun, [turn]),
+    "/api/turns/1/detail": { overview: makeDiff(turn), blocks: [], cache_diff: {} },
   });
-
   const user = userEvent.setup();
   render(<App />);
-
-  const svg = await screen.findByRole("region", {
-    name: "Run timeline in tokens by turn",
-  });
+  const chart = (await screen.findByRole("heading", { name: "Token breakdown" })).closest("section")!;
+  expect(within(chart).getByTitle("6,000").textContent).toContain("42%");
+  expect(within(chart).getByTitle("8,000").textContent).toContain("56%");
+  expect(within(chart).getByTitle("160").textContent).toContain("1%");
+  expect(within(chart).getByTitle("14,160")).toBeTruthy();
   expect(document.body.textContent).not.toContain("$NaN");
-
-  const bar1 = svg.querySelector('[data-turn-id="1"]') as HTMLElement;
-  expect(bar1).toBeTruthy();
-  expect(bar1.getAttribute("data-total-tokens")).toBe("14160");
-  const segCacheWrite = bar1.querySelector('[data-segment="cache_write"]');
-  const segUncached = bar1.querySelector('[data-segment="uncached"]');
-  const segOutput = bar1.querySelector('[data-segment="output"]');
-  expect(segCacheWrite?.getAttribute("data-tokens")).toBe("8000");
-  expect(segUncached?.getAttribute("data-tokens")).toBe("6000");
-  expect(segOutput?.getAttribute("data-tokens")).toBe("160");
-
-  // Click turn 1 (known $0.00 cost)
-  await user.click(bar1);
-  const drawer1 = await screen.findByRole("dialog");
-  expect(within(drawer1).getByText("14,160 tok")).toBeTruthy();
-  expect(within(drawer1).getByText("$0.00")).toBeTruthy();
-  expect(within(drawer1).getByText("First turn of session")).toBeTruthy();
-
-  // Close with Escape
-  await user.keyboard("{Escape}");
-  expect(screen.queryByRole("dialog")).toBeNull();
-
-  // Click turn 2 (unknown null cost -> "—", never "$0.00")
-  const bar2 = svg.querySelector('[data-turn-id="2"]') as HTMLElement;
-  await user.click(bar2);
-  const drawer2 = await screen.findByRole("dialog");
-  expect(within(drawer2).getByText("Cost").nextElementSibling?.textContent).toBe("—");
-  expect(within(drawer2).getByText("No cache bust recorded")).toBeTruthy();
+  expect(screen.getByText("Partial")).toBeTruthy();
+  await user.click(screen.getByRole("link", { name: "v1" }));
+  expect(window.location.hash).toBe("#runs/1");
+  const inspector = await screen.findByRole("complementary", { name: "Inspector" });
+  expect(within(inspector).getByText("$0.00")).toBeTruthy();
 });
 
-test("opens Drawer by global turn.id for all 4 cache statuses and overlapping turn_index across sessions", async () => {
-  // Two sessions in stage "review" both have turn_index === 1, with distinct global turn.id (12 vs 16)!
-  const turnFirst = makeTurn({
-    id: 11,
-    session_id: 3,
-    turn_index: 0,
-    run_turn_number: 1,
-    stage: "review",
-    model: "gemini-2.5-flash",
-    cached_read_tokens: 8000,
-    cache_write_tokens: 0,
-    uncached_tokens: 6000,
-    output_tokens: 160,
-    cost_usd: 0.00244,
-    cache_bust_confirmed: 0,
-    cache_bust_reason: null,
-  });
-  const turnConfirmed = makeTurn({
-    id: 12,
-    session_id: 3,
-    turn_index: 1,
-    run_turn_number: 2,
-    stage: "review",
-    model: "gemini-2.5-flash",
-    cached_read_tokens: 0,
-    cache_write_tokens: 0,
-    uncached_tokens: 14000,
-    output_tokens: 160,
-    cost_usd: 0.0046,
-    cache_bust_confirmed: 1,
-    cache_bust_reason: "cached_content_changed",
-    cache_bust_wasted_tokens: 8000,
-    cache_bust_cost_usd: 0.00216,
-  });
-  const turnNormal = makeTurn({
-    id: 13,
-    session_id: 3,
-    turn_index: 2,
-    run_turn_number: 3,
-    stage: "review",
-    model: "gemini-2.5-flash",
-    cached_read_tokens: 8000,
-    cache_write_tokens: 0,
-    uncached_tokens: 6000,
-    output_tokens: 160,
-    cost_usd: 0.00244,
-    cache_bust_confirmed: 0,
-    cache_bust_reason: null,
-  });
-  const turnDrift = makeTurn({
-    id: 16,
-    session_id: 4,
-    turn_index: 1,
-    run_turn_number: 4,
-    stage: "review",
-    model: "claude-sonnet-4",
-    input_tokens: 300,
-    cached_read_tokens: 0,
-    cache_write_tokens: 0,
-    uncached_tokens: 300,
-    output_tokens: 30,
-    cost_usd: 0.00135,
-    cache_bust_confirmed: 0,
-    cache_bust_reason: "prefix_drift_unconfirmed",
-    cache_bust_wasted_tokens: null,
-    cache_bust_cost_usd: null,
-  });
-
+test("resolves legacy #profiler and inspects overlapping turn indices by global ID", async () => {
+  const first = makeTurn({ id: 11, session_id: 3, cost_usd: 0 });
+  const confirmed = makeTurn({ id: 12, session_id: 3, turn_index: 1, cache_bust_confirmed: 1,
+    cache_bust_reason: "cached_content_changed", cache_bust_wasted_tokens: 8000 });
+  const drift = makeTurn({ id: 16, session_id: 4, turn_index: 1, cost_usd: null,
+    cache_bust_reason: "prefix_drift_unconfirmed" });
+  window.location.hash = "#profiler";
   const api = mockApi({
-    "/api/runs": [baseRun],
-    "/api/runs/1": baseRun,
-    "/api/runs/1/timeline": {
-      run_id: 1,
-      turns: [turnFirst, turnConfirmed, turnNormal, turnDrift],
-    },
-    "/api/turns/11/cache-diff": makeDiff(turnFirst),
-    "/api/turns/12/cache-diff": makeDiff(turnConfirmed, {
-      cache_bust_jsonpath: "$.cachedContent",
-      cache_bust_diff: "--- previous\n+++ current\n-cachedContents/demo-a\n+cachedContents/demo-b\n",
-    }),
-    "/api/turns/13/cache-diff": makeDiff(turnNormal),
-    "/api/turns/16/cache-diff": makeDiff(turnDrift, {
-      cache_bust_jsonpath: "$.system[0]",
-      cache_bust_diff: "--- previous\n+++ current\n-Check the example.\n+Check the revised example.\n",
-    }),
+    "/api/runs": [listed()],
+    "/api/runs/1/trace": traceOf(baseRun, [first, confirmed, drift]),
+    "/api/turns/11/detail": { overview: makeDiff(first), blocks: [], cache_diff: {} },
+    "/api/turns/12/detail": { overview: makeDiff(confirmed), blocks: [],
+      cache_diff: { json_path: "$.cachedContent", unified_diff: "-demo-a\n+demo-b" } },
+    "/api/turns/16/detail": { overview: makeDiff(drift), blocks: [],
+      cache_diff: { json_path: "$.system[0]", unified_diff: "-example\n+revised example" } },
   });
-
   const user = userEvent.setup();
   render(<App />);
-
-  const svg = await screen.findByRole("region", {
-    name: "Run timeline in tokens by turn",
-  });
-
-  // Only turn 12 (confirmed=1) gets a red bust dot, NEVER turn 16 (prefix_drift_unconfirmed)
-  const bustDots = svg.querySelectorAll(".bust-marker");
-  expect(bustDots).toHaveLength(1);
-  expect(bustDots[0].getAttribute("data-bust-turn-id")).toBe("12");
-
-  // 1. Click turn 12 (session 3, turn_index 1 -> confirmed bust)
-  await user.click(svg.querySelector('[data-turn-id="12"]') as HTMLElement);
-  const d12 = await screen.findByRole("dialog");
-  expect(d12.getAttribute("data-turn-id")).toBe("12");
-  expect(await within(d12).findByText("$.cachedContent")).toBeTruthy();
-  expect(within(d12).getByText(/Cache bust confirmed/)).toBeTruthy();
-  expect(within(d12).getByText(/8,000/)).toBeTruthy();
-  expect(within(d12).getByText(/demo-b/)).toBeTruthy();
-
-  // 2. Close and click turn 16 (session 4, SAME turn_index 1 -> prefix_drift_unconfirmed)
-  await user.keyboard("{Escape}");
-  await user.click(svg.querySelector('[data-turn-id="16"]') as HTMLElement);
-  const d16 = await screen.findByRole("dialog");
-  expect(d16.getAttribute("data-turn-id")).toBe("16");
-  expect(await within(d16).findByText("$.system[0]")).toBeTruthy();
-  expect(
-    within(d16).getByText(/Prefix drift unconfirmed — insufficient cache baseline/),
-  ).toBeTruthy();
-  expect(within(d16).getByText(/Check the revised example/)).toBeTruthy();
-  expect(within(d16).queryByText(/Cache bust confirmed/)).toBeNull();
-
-  // 3. Click turn 13 (normal non-first turn -> "No cache bust recorded" in EN and "Слёт кэша не зафиксирован" in RU)
-  await user.keyboard("{Escape}");
-  await user.click(svg.querySelector('[data-turn-id="13"]') as HTMLElement);
-  const d13 = await screen.findByRole("dialog");
-  expect(within(d13).getByText("No cache bust recorded")).toBeTruthy();
+  const waterfall = await screen.findByRole("region", { name: "Trace Waterfall" });
+  expect(waterfall.querySelectorAll(".trace-row.turn .badge.amber")).toHaveLength(1);
+  const knownButton = waterfall.querySelector<HTMLButtonElement>('[data-trace-entry="turn:12"]')!;
+  const driftButton = waterfall.querySelector<HTMLButtonElement>('[data-trace-entry="turn:16"]')!;
+  await user.click(knownButton);
+  let inspector = screen.getByRole("complementary", { name: "Inspector" });
+  await user.click(within(inspector).getByRole("button", { name: "Cache Diff" }));
+  expect(await within(inspector).findByText("$.cachedContent")).toBeTruthy();
+  expect(within(inspector).getByText("Cache bust")).toBeTruthy();
+  expect(within(inspector).getByText("cachedContent resource changed")).toBeTruthy();
+  expect(within(inspector).getByText("+demo-b")).toBeTruthy();
 
   await user.keyboard("{Escape}");
-  await user.click(screen.getByRole("button", { name: "Switch language" }));
-  await user.click(svg.querySelector('[data-turn-id="13"]') as HTMLElement);
-  const d13Ru = await screen.findByRole("dialog");
-  expect(within(d13Ru).getByText("Слёт кэша не зафиксирован")).toBeTruthy();
-
-  // Verify both overlapping turns hit their distinct global /api/turns/{id}/cache-diff endpoints
-  const urls = api.mock.calls.map(([url]) => url);
-  expect(urls).toContain("/api/turns/12/cache-diff");
-  expect(urls).toContain("/api/turns/16/cache-diff");
-  expect(urls).toContain("/api/turns/13/cache-diff");
+  expect(screen.getByText("Select a turn to inspect its payload.")).toBeTruthy();
+  expect(document.activeElement).toBe(knownButton);
+  await user.keyboard("{ArrowDown}");
+  await user.click(driftButton);
+  inspector = screen.getByRole("complementary", { name: "Inspector" });
+  await user.click(within(inspector).getByRole("button", { name: "Cache Diff" }));
+  expect(await within(inspector).findByText("$.system[0]")).toBeTruthy();
+  expect(within(inspector).getByText("unconfirmed prefix drift")).toBeTruthy();
+  expect(within(inspector).queryByText("Cache bust")).toBeNull();
+  expect(within(inspector).getByText("+revised example")).toBeTruthy();
+  await user.click(within(inspector).getByRole("button", { name: "Overview" }));
+  expect(within(inspector).getByText("Total spend").nextElementSibling?.textContent).toBe("—");
+  expect(api.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining([
+    "/api/turns/12/detail", "/api/turns/16/detail",
+  ]));
 });
 
 test("renders Compare view for improvement, regression, and group mode (Median/p90)", async () => {
@@ -651,104 +550,30 @@ test("renders Compare view for improvement, regression, and group mode (Median/p
   expect(outersReg[1].getAttribute("data-outer-pct")).toBe("100.00");
 });
 
-test("filters Profiler by stage, switches to 2-level Flamegraph, and renders single-stage default run", async () => {
-  const defaultRun: RunDetail = {
-    ...baseRun,
-    id: 9,
-    run_ids: [9],
-    label: "import.jsonl",
-    version: null,
-    flow: null,
-    source: "antigravity",
-    metrics: { ...baseMetrics, turns: 1, cache_busts_count: 0 },
-    stages: {
-      default: { ...baseMetrics, turns: 1, cache_busts_count: 0 },
-    },
-    flamegraph: {
-      name: "import.jsonl",
-      quadratic_tokens: 500,
-      quadratic_cost_usd: 0.002,
-      direct_tokens: 500,
-      cost_known: true,
-      children: {
-        default: {
-          name: "default",
-          quadratic_tokens: 500,
-          quadratic_cost_usd: 0.002,
-          direct_tokens: 500,
-          cost_known: true,
-          children: {
-            msg: {
-              name: "msg",
-              quadratic_tokens: 500,
-              quadratic_cost_usd: 0.002,
-              direct_tokens: 500,
-              cost_known: true,
-              children: {
-                system: {
-                  name: "system",
-                  quadratic_tokens: 300,
-                  quadratic_cost_usd: 0.0012,
-                  direct_tokens: 300,
-                  cost_known: true,
-                  children: {},
-                },
-                user: {
-                  name: "user",
-                  quadratic_tokens: 200,
-                  quadratic_cost_usd: 0.0008,
-                  direct_tokens: 200,
-                  cost_known: true,
-                  children: {},
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-    findings: {
-      tool_output_explosion: [],
-      file_reread: [],
-      thrashing_loop: [],
-      schema_tax: [],
-    },
-    culprits: [
-      {
-        stage: "default",
-        category: "system",
-        name: "system",
-        direct_tokens: 300,
-        turns_alive: 1,
-        quadratic_tokens: 300,
-        quadratic_cost_usd: 0.0012,
-        run_percent: 60,
-        tags: [],
-      },
-    ],
-    waste_summary: { tokens: 0, cost_usd: 0.0 },
-  };
-  const turn = makeTurn({ id: 90, stage: "default", turn_index: 0, run_turn_number: 1 });
-
-  mockApi({
-    "/api/runs": [defaultRun],
-    "/api/runs/9": defaultRun,
-    "/api/runs/9/timeline": { run_id: 9, turns: [turn] },
+test("searches and sorts runs and sends sidebar filters to the API", async () => {
+  const a = listed();
+  const b = { ...a, id: 2, label: "Review alpha", total_tokens: 200 };
+  window.location.hash = "#runs";
+  const api = mockApi({
+    "/api/runs": [a, b],
+    [`/api/runs?${FILTERS}`]: [a, b],
+    [`/api/runs?${FILTERS}&q=Review`]: [b],
+    [`/api/runs?period=all&hide_noise=false&q=Review`]: [b],
   });
-
   const user = userEvent.setup();
   render(<App />);
-
-  // Clean run has green TL;DR banner and 1 stage ("Default")
-  const tldr = await screen.findByText(/No waste findings or confirmed cache busts/);
-  expect(tldr.closest(".tldr")?.classList.contains("good")).toBe(true);
-  expect(screen.getByText("1 stage")).toBeTruthy();
-
-  // Switch to 2-level Flamegraph and verify System prompt is split out from Messages
-  await user.click(screen.getByRole("button", { name: "Flamegraph" }));
-  expect(screen.getByRole("button", { name: /Default · 100%/ })).toBeTruthy();
-  expect(screen.getByText(/System prompt · 60%/)).toBeTruthy();
-  expect(screen.getByText(/Messages · 40%/)).toBeTruthy();
+  await screen.findByRole("link", { name: "Review alpha" });
+  const sort = screen.getByRole("button", { name: "Run" });
+  await user.click(sort);
+  expect(sort.closest("th")?.getAttribute("aria-sort")).toBe("ascending");
+  expect(screen.getAllByRole("row")[1].textContent).toContain("Review alpha");
+  await user.type(screen.getByRole("searchbox"), "Review");
+  await waitFor(() => expect(screen.queryByRole("link", { name: "v1" })).toBeNull());
+  await screen.findByRole("link", { name: "Review alpha" });
+  const noise = screen.getByRole("checkbox", { name: "Hide single-turn noise" });
+  expect((noise as HTMLInputElement).checked).toBe(true);
+  await user.click(noise);
+  expect(api.mock.calls.map(([url]) => url)).toContain("/api/runs?period=all&hide_noise=false&q=Review");
 });
 
 test("R-001/R-002/R-006: respects workflow scope, avoids numeric version collisions, handles zero & mixed verdicts and group labels", async () => {
@@ -917,93 +742,49 @@ test("R-001/R-002/R-006: respects workflow scope, avoids numeric version collisi
   expect(mixedRu.textContent).not.toContain("экономит");
 });
 
-test("R-003/R-004/R-007/R-008: Drawer traps Tab with inert shell, skip-link keeps #compare, empty unused_tools schema_tax and StagePipeline scale", async () => {
-  const schemaRun: RunDetail = {
+test("opens Findings and Icicle, scopes shortcuts, and keeps the skip link on Compare", async () => {
+  const run: RunDetail = {
     ...baseRun,
-    stages: {
-      plan: { ...baseMetrics, cost_usd: 0.3024, total_tokens: 85000, turns: 6 },
-      dev: { ...baseMetrics, cost_usd: 0.1512, total_tokens: 42000, turns: 4 },
-    },
-    findings: {
-      tool_output_explosion: [],
-      file_reread: [],
-      thrashing_loop: [],
-      schema_tax: [
-        {
-          session_id: 2,
-          input_percent: 44.7059,
-          unused_tools: [],
-          saved_tokens: 0,
-          saved_cost_usd: 0,
-          stage: "plan",
-          stages: ["plan"],
-          turns: 4,
-          preview: '{"name":"read_file"}',
-          category: "tool_schema",
-        },
-      ],
-    },
+    findings: { ...baseRun.findings, schema_tax: [{
+      session_id: 2, input_percent: 44.7059, unused_tools: [], saved_tokens: 0,
+      saved_cost_usd: 0, stage: "plan", stages: ["plan"], turns: 4,
+      preview: '{"name":"read_file"}', category: "tool_schema",
+    }] },
   };
-  const run2 = { ...schemaRun, id: 2, run_ids: [2], version: "v2", label: "v2" };
-  const turn = makeTurn({ id: 16, session_id: 4, turn_index: 1, run_turn_number: 1 });
-
+  const first = makeTurn({ id: 16, session_id: 4, turn_index: 1 });
+  const other = { ...run, id: 2, run_ids: [2], version: "v2", label: "v2" };
+  window.location.hash = "#runs/1";
   mockApi({
-    "/api/runs": [schemaRun, run2],
-    "/api/runs/1": schemaRun,
-    "/api/runs/1/timeline": { run_id: 1, turns: [turn] },
-    "/api/turns/16/cache-diff": makeDiff(turn),
+    "/api/runs": [listed(run), listed(other)],
+    "/api/runs/1/trace": traceOf(run, [first]),
+    "/api/turns/16/detail": { overview: makeDiff(first), blocks: [], cache_diff: {} },
     "/api/compare?a=v1&b=v2&flow=kandev-mvp": {
-      flow: "kandev-mvp",
-      mode: "single",
-      a_ref: "v1",
-      b_ref: "v2",
-      a_run_ids: [1],
-      b_run_ids: [2],
-      a: baseMetrics,
-      b: baseMetrics,
-      delta: { ...baseMetrics, total_tokens: 0, cost_usd: 0, cache_hit_percent: 0, cache_busts_count: 0, turns: 0 },
-      stages: { plan: { a: baseMetrics, b: baseMetrics, delta: { ...baseMetrics, total_tokens: 0 } } },
-      flamegraphs: { a: baseRun.flamegraph, b: baseRun.flamegraph },
-      top_drivers: [],
+      flow: "kandev-mvp", mode: "single", a_ref: "v1", b_ref: "v2",
+      a_run_ids: [1], b_run_ids: [2], a: baseMetrics, b: baseMetrics, delta: { total_tokens: 0 },
+      stages: {}, flamegraphs: { a: baseRun.flamegraph, b: baseRun.flamegraph }, top_drivers: [],
     },
   });
-
   const user = userEvent.setup();
   render(<App />);
+  const waterfall = await screen.findByRole("region", { name: "Trace Waterfall" });
+  waterfall.focus();
+  await user.keyboard("w");
+  expect(waterfall.querySelector('[data-trace-entry="turn:16"]')).toBeNull();
+  await user.keyboard("e");
+  expect(waterfall.querySelector('[data-trace-entry="turn:16"]')).toBeTruthy();
+  const query = screen.getByRole("searchbox");
+  await user.type(query, "w");
+  expect((query as HTMLInputElement).value).toBe("w");
 
-  // R-007: schema_tax with empty unused_tools must NOT say "0 unused tool schemas"
+  await user.click(screen.getByRole("button", { name: "Findings" }));
   expect(await screen.findByText("Tool schemas consume 44.7% of input")).toBeTruthy();
   expect(screen.queryByText(/0 unused tool/)).toBeNull();
   expect(screen.queryByText(/If fixed → saves 0/)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Flamegraph (Icicle)" }));
+  expect(document.querySelector(".icicle-level-3")).toBeTruthy();
 
-  // R-008: Stage Pipeline scales relative to max stage cost ($0.3024 -> 100%, $0.1512 -> 50%)
-  const planBtn = screen.getByRole("button", { name: /^Plan / });
-  const devBtn = screen.getByRole("button", { name: /^Dev / });
-  expect((planBtn.querySelector(".bar-fill") as HTMLElement).style.width).toBe("100%");
-  expect((devBtn.querySelector(".bar-fill") as HTMLElement).style.width).toBe("50%");
-
-  // R-003: Drawer sets inert on #app-shell and traps Tab & Shift+Tab inside dialog
-  const bar = document.querySelector('[data-turn-id="16"]') as HTMLElement;
-  await user.click(bar);
-  const dialog = await screen.findByRole("dialog");
-  const closeBtn = within(dialog).getByRole("button", { name: "Close turn details" });
-  const shell = document.getElementById("app-shell") as HTMLElement & { inert: boolean };
-  expect(shell.inert).toBe(true);
-  expect(document.activeElement).toBe(closeBtn);
-
-  await user.tab();
-  expect(dialog.contains(document.activeElement)).toBe(true);
-  await user.tab({ shift: true });
-  expect(dialog.contains(document.activeElement)).toBe(true);
-
-  await user.keyboard("{Escape}");
-  expect(screen.queryByRole("dialog")).toBeNull();
-  expect(shell.inert).toBe(false);
-
-  // R-004: Skip-link on #compare keeps #compare active and focuses #main-content
-  await user.click(screen.getByRole("button", { name: "Compare" }));
+  await user.click(screen.getByRole("link", { name: "Compare" }));
   await screen.findByLabelText("Workflow");
-  expect(window.location.hash).toBe("#compare");
   await user.click(screen.getByText("Skip to main content"));
   expect(window.location.hash).toBe("#compare");
   expect(document.activeElement?.id).toBe("main-content");

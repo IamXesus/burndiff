@@ -652,3 +652,110 @@ def test_proxy_cli_passes_default_listen_db_and_environment_upstream(
         False,
     )
     assert options["log_config"]["filters"]["credentials"]["()"] is server.ScrubLogs
+
+
+@pytest.mark.asyncio
+async def test_kandev_luna_has_own_cache_session_and_compaction_keeps_thread(tmp_path):
+    db = tmp_path / "classification.db"
+
+    async def upstream(request):
+        body = json.loads(await request.aread())
+        return httpx.Response(
+            200,
+            stream=Stream(
+                [
+                    json.dumps(
+                        {
+                            "id": body["test_id"],
+                            "model": body["model"],
+                            "usage": {
+                                "input_tokens": 4000,
+                                "input_tokens_details": {
+                                    "cached_tokens": body["cached"]
+                                },
+                            },
+                        }
+                    ).encode()
+                ]
+            ),
+        )
+
+    def history(count):
+        return [_message("user", f"input {number}") for number in range(count)]
+
+    kandev = _message(
+        "user",
+        "Kandev Task ID: c1ed\nKandev Session ID: b32a\n"
+        "<!-- /workflow-instructions -->\n[SPEC — DEFINE]\nЗаголовок задачи",
+    )
+    async with _proxy(db, upstream) as client:
+        for response, key, model, input_, cached, window in [
+            ("resp_main", "main", "gpt-6.2-sol", [kandev], 2048, "main:1"),
+            ("resp_luna", "luna", "gpt-5.6-luna", [kandev], 0, "luna:1"),
+            (
+                "resp_title",
+                "main",
+                "gpt-6.2-sol",
+                [
+                    kandev,
+                    {
+                        "type": "function_call",
+                        "name": "mcp__kandev__update_task_kandev",
+                        "arguments": '{"task_id":"self","title":"Уточнённый заголовок"}',
+                    },
+                ],
+                2048,
+                "main:1",
+            ),
+            ("resp_old", "01a1c04c", "gpt-6.2-sol", history(161), 2048, "01a1c04c:55"),
+            ("resp_compact", "01a1c04c", "gpt-6.2-sol", history(14), 0, "01a1c04c:56"),
+            (
+                "resp_retry_a",
+                "01a1c04c",
+                "gpt-6.2-sol",
+                history(68),
+                2048,
+                "01a1c04c:56",
+            ),
+            (
+                "resp_retry_b",
+                "01a1c04c",
+                "gpt-6.2-sol",
+                history(68),
+                2048,
+                "01a1c04c:56",
+            ),
+            ("resp_new", "main", "gpt-6.2-sol", history(14), 2048, "main:2"),
+        ]:
+            result = await client.post(
+                "/v1/responses",
+                headers={"x-codex-window-id": window},
+                json={
+                    "test_id": response,
+                    "model": model,
+                    "input": input_,
+                    "prompt_cache_key": key,
+                    "cached": cached,
+                },
+            )
+            assert result.status_code == 200
+    with closing(connect(db, read_only=True)) as conn:
+        rows = conn.execute(
+            """
+            SELECT r.source_key, r.label, s.source_session_id, s.is_sidechain,
+                   t.turn_index, t.is_compaction, t.cache_bust_confirmed,
+                   json_extract(t.meta_json, '$.tags.stage') AS stage
+            FROM turns t JOIN sessions s ON s.id = t.session_id JOIN runs r ON r.id = s.run_id
+            ORDER BY t.id
+            """
+        ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("kandev:c1ed", "Уточнённый заголовок", "pck:main", 0, 0, 0, 0, "spec"),
+        ("kandev:c1ed", "Уточнённый заголовок", "pck:luna", 1, 0, 0, 0, "spec"),
+        ("kandev:c1ed", "Уточнённый заголовок", "pck:main", 0, 1, 0, 0, "spec"),
+        ("thread:01a1c04c", "thread:01a1c04c", "pck:01a1c04c", 0, 0, 0, 0, "default"),
+        ("thread:01a1c04c", "thread:01a1c04c", "pck:01a1c04c", 0, 1, 1, 1, "default"),
+        ("thread:01a1c04c", "thread:01a1c04c", "pck:01a1c04c", 0, 2, 0, 0, "default"),
+        ("thread:01a1c04c", "thread:01a1c04c", "pck:01a1c04c", 0, 3, 0, 0, "default"),
+        ("kandev:c1ed", "Уточнённый заголовок", "pck:main", 0, 2, 1, 0, "spec"),
+    ]

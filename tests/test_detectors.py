@@ -9,6 +9,7 @@ from burndiff.analysis.detectors import (
     thrashing_loop,
     tool_output_explosion,
 )
+from burndiff.analysis.prompt import prompt_blocks
 from burndiff.analysis.quadratic import (
     BlockBurn,
     FlameNode,
@@ -158,26 +159,108 @@ def test_imported_tool_result_errors_mark_their_calls():
 
 
 @pytest.mark.parametrize(
-    ("schema_tokens", "called", "expected"),
+    ("schema_tokens", "input_tokens", "called", "expected"),
     [
-        (40, True, None),
-        (41, True, (20.5, ())),
-        (4, False, (2.0, ("search",))),
+        (3, 200, False, None),
+        (4, 200, True, (2.0, ())),
+        (4, 200, False, (2.0, ("search",))),
+        (5, 800, False, None),
+        (1999, 200_000, False, None),
+        (2000, 200_000, False, (1.0, ("search",))),
     ],
 )
-def test_schema_tax_checks_strict_mean_share_or_unused_tool(
-    schema_tokens, called, expected
+def test_schema_tax_requires_two_percent_or_two_thousand_tokens(
+    schema_tokens, input_tokens, called, expected
 ):
     blocks = [_block("tool_schema", tool_name="search", tokens=schema_tokens)]
     if called:
         blocks += [_block("tool_call", tool_name="search")]
-    turns = [{"input_tokens": value} for value in (20, 180)]
+    turns = [{"input_tokens": value} for value in (20, input_tokens - 20)]
     findings = schema_tax(_run(SessionBurn(1, False, turns, blocks)))
     if expected is None:
         assert findings == []
     else:
         (finding,) = findings
         assert (finding.input_percent, finding.unused_tools) == expected
+
+
+@pytest.mark.parametrize("repeat_args", [False, True])
+def test_thrashing_recovers_exec_command_repetitions_and_failed_scripts(repeat_args):
+    history = []
+    for i, output in enumerate(
+        [
+            {"exit_code": 1},
+            "Script failed in 0s\nOutput:\nTypeError",
+            {"exit_code": 2},
+        ]
+    ):
+        history.extend(
+            [
+                {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": f"c{i}",
+                    "input": f'await tools.exec_command({{cmd: "check {0 if repeat_args else i}"}})',
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": f"c{i}",
+                    "output": output,
+                },
+            ]
+        )
+    with closing(connect(":memory:")) as conn:
+        repo = Repository(conn)
+        run_id = repo.upsert_run("proxy", "exec", "exec")["id"]
+        blob = repo.store_blob({"input": history})
+        repo.write_turns(
+            run_id,
+            [
+                Turn(
+                    Session(),
+                    0,
+                    "openai_responses",
+                    usage=Usage(1000),
+                    req_blob_id=blob,
+                )
+            ],
+        )
+        burn = analyze_run(conn, workflow_runs(conn)[0])
+    (finding,) = thrashing_loop(burn)
+    assert finding.tool_name == "exec_command"
+    assert finding.repeated_args is repeat_args
+    assert len(finding.calls) == 3 and all(call.is_error for call in finding.calls)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        [{"exit_code": 0, "error_class": "stdout"}, {"exit_code": 1}],
+        'Script completed\nOutput:\n{"exit_code":0,"error_class":"stdout"}\n{"exit_code":1}',
+    ],
+)
+def test_exec_batch_error_marks_only_results_with_identified_failures(output):
+    history = [
+        {
+            "type": "custom_tool_call",
+            "name": "exec",
+            "call_id": "c1",
+            "input": 'tools.exec_command({cmd:"check 1"}); tools.exec_command({cmd:"check 2"});',
+        },
+        {
+            "type": "custom_tool_call_output",
+            "call_id": "c1",
+            "output": output,
+        },
+    ]
+    blocks = dict(prompt_blocks("openai_responses", {"input": history}))
+    for kind in ("call", "result"):
+        assert blocks[kind, "c1", 0].is_error is False
+        assert blocks[kind, "c1", 1].is_error is True
+    history[1]["output"] = "Script failed in 0s\nOutput:\nTypeError"
+    blocks = dict(prompt_blocks("openai_responses", {"input": history}))
+    assert all(not blocks["call", "c1", i].is_error for i in range(2))
+    assert blocks["result", "c1", 0].is_error
 
 
 @pytest.mark.parametrize("filename", ["antigravity_sample.jsonl", "codex_sample.jsonl"])

@@ -5,9 +5,10 @@ from typer.testing import CliRunner
 
 from burndiff.analysis.compare import compare
 from burndiff.analysis.detectors import file_reread
-from burndiff.analysis.pricing import cost_usd
+from burndiff.analysis.pricing import cost_usd, load_pricing
 from burndiff.analysis.quadratic import analyze_run, workflow_runs
 from burndiff.cli import app
+from burndiff.ir.classify import classify_proxy_request
 from burndiff.ir.db import connect
 from burndiff.ir.models import Session, Turn, Usage
 from burndiff.ir.repo import Repository
@@ -31,10 +32,15 @@ def _capture(
         "anthropic",
         model=model,
         usage=usage,
-        meta={"tags": tags},
+        meta={
+            "tags": tags,
+            "message_lineage_hashes": [],
+            "explicit_keys": sorted(tags),
+        },
         cost_usd=cost_usd(model, usage),
     )
-    _store(repo, tags, turn, request, None, [])
+    classification = classify_proxy_request("anthropic", request or {}, tags)
+    _store(repo, turn, request, classification, classification.run_key, load_pricing())
     return turn
 
 
@@ -177,6 +183,9 @@ def test_stage_shards_merge_and_flamegraph_deltas_align_by_path(monkeypatch):
     assert leaf["quadratic_cost_usd"] == pytest.approx(-0.000027)
     graph = grouped["flamegraphs"]["a"]
     assert grouped["mode"] == "group"
-    assert graph["quadratic_tokens"] == 3 * run.flamegraph.children["plan"].quadratic_tokens
+    assert (
+        graph["quadratic_tokens"]
+        == 3 * run.flamegraph.children["plan"].quadratic_tokens
+    )
     plan_read = graph["children"]["plan"]["children"]["file_read"]["children"]["a.py"]
     assert plan_read["quadratic_tokens"] == 18
