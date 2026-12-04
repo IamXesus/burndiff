@@ -152,6 +152,32 @@ def proxy(
 
 
 @app.command()
+def reindex(
+    ctx: typer.Context,
+    db: DatabaseOption = None,
+    dry_run: Annotated[
+        bool, typer.Option(help="Preview without changing the database.")
+    ] = False,
+) -> None:
+    """Reclassify archived proxy captures and recalculate cache diagnostics."""
+    from .ir.reindex import reindex as reindex_db
+
+    try:
+        summary = reindex_db(db or ctx.obj, dry_run=dry_run)
+    except (OSError, sqlite3.Error):
+        _fail("Could not reindex the SQLite database.")
+    action = "would change" if dry_run else "changed"
+    console.print(
+        f"Proxy turns: {summary.scanned} scanned, {summary.changed} {action}, "
+        f"{summary.without_requests} without archived requests, {summary.tail} from live capture."
+    )
+    if not dry_run:
+        console.print(
+            f"Removed {summary.removed_sessions} empty sessions and {summary.removed_runs} empty runs."
+        )
+
+
+@app.command()
 def runs(ctx: typer.Context, db: DatabaseOption = None) -> None:
     """List captured runs and their token totals."""
     try:

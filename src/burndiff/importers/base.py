@@ -11,6 +11,7 @@ from typing import BinaryIO, cast
 
 from burndiff.analysis.cache_diff import PreviousCall, analyze_cache
 from burndiff.analysis.pricing import cost_usd, load_pricing
+from burndiff.ir.classify import extract_kandev_meta
 from burndiff.ir.models import Block, Usage
 from burndiff.ir.repo import Repository
 from burndiff.ir.scrub import content_text, scrub
@@ -198,8 +199,16 @@ def import_file(
             else readers[source](records)
         )
         previous_calls = {}
+        kandev = {}
         for turn in turns:
             assert turn.usage is not None
+            if not kandev.get("kandev_task_id"):
+                user_text = "\n\x00\n".join(
+                    block.content
+                    for block in turn.blocks
+                    if block.role == "user" and isinstance(block.content, str)
+                )
+                kandev = extract_kandev_meta(user_text, ())
             turn.cost_usd = cost_usd(
                 turn.model,
                 turn.usage,
@@ -221,6 +230,19 @@ def import_file(
         _check_unchanged(stream, before)
         if batch:
             repo.write_turns(run["id"], batch)
+        if task_id := kandev.get("kandev_task_id"):
+            with repo.conn:
+                repo.conn.execute(
+                    "UPDATE runs SET meta_json = json_patch(COALESCE(meta_json, '{}'), ?) WHERE id = ?",
+                    (
+                        content_text({"kandev_task_id": task_id, "run_kind": "kandev"}),
+                        run["id"],
+                    ),
+                )
+                if not cleaned.get("run") and kandev.get("label"):
+                    repo.upgrade_run_label(
+                        run["id"], kandev["label"], kandev["label_priority"]
+                    )
         if cleaned:
             _update_tags(repo, run["id"], cleaned)
         repo.complete_run(run["id"], records.warnings)

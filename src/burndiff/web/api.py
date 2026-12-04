@@ -27,11 +27,13 @@ from burndiff.analysis.pricing import (
 from burndiff.analysis.quadratic import (
     DEFAULT_STAGE,
     TURN_CONTEXT_SQL,
+    TURN_IDENTITY_SQL,
     BlockBurn,
     FlameNode,
     RunBurn,
     WorkflowRun,
     analyze_run,
+    dedupe_run_turns,
     workflow_runs,
 )
 from burndiff.ir.db import connect
@@ -200,7 +202,7 @@ def _timeline(conn: sqlite3.Connection, run: WorkflowRun) -> list[dict]:
     placeholders = ", ".join("?" for _ in run.run_ids)
     rows = conn.execute(
         f"""
-        SELECT {_TURN_SQL}, s.is_sidechain, {TURN_CONTEXT_SQL}
+        SELECT {_TURN_SQL}, s.is_sidechain, t.req_blob_id, {TURN_CONTEXT_SQL}, {TURN_IDENTITY_SQL}
         FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
         JOIN runs AS r ON r.id = s.run_id
         WHERE s.run_id IN ({placeholders})
@@ -211,7 +213,7 @@ def _timeline(conn: sqlite3.Connection, run: WorkflowRun) -> list[dict]:
     )
     return [
         dict(_turn_payload(row, catalog), run_turn_number=number)
-        for number, row in enumerate(rows, start=1)
+        for number, row in enumerate(dedupe_run_turns(rows), start=1)
     ]
 
 

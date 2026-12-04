@@ -23,17 +23,45 @@ class Repository:
     def _transaction(self):
         return nullcontext() if self.conn.in_transaction else self.conn
 
-    def upsert_run(self, source: str, source_key: str, label: str) -> sqlite3.Row:
+    def upsert_run(
+        self, source: str, source_key: str, label: str, *, meta: dict | None = None
+    ) -> sqlite3.Row:
         with self._transaction():
             self.conn.execute(
-                "INSERT INTO runs (source, source_key, label) VALUES (?, ?, ?) "
+                "INSERT INTO runs (source, source_key, label, meta_json) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT (source, source_key) DO NOTHING",
-                (scrub_text(source), source_key, scrub_text(label)),
+                (
+                    scrub_text(source),
+                    source_key,
+                    scrub_text(label),
+                    content_text(scrub(meta)) if meta is not None else None,
+                ),
             )
             return self.conn.execute(
                 "SELECT * FROM runs WHERE source = ? AND source_key = ?",
                 (scrub_text(source), source_key),
             ).fetchone()
+
+    def upgrade_run_label(self, run_id: int, label: str, priority: int) -> None:
+        with self._transaction():
+            self.conn.execute(
+                """
+                UPDATE runs SET label = ?,
+                    meta_json = json_set(COALESCE(meta_json, '{}'), '$.label_priority', ?)
+                WHERE id = ? AND (
+                    COALESCE(json_extract(meta_json, '$.label_priority'), 0) < ?
+                    OR (json_extract(meta_json, '$.label_priority') = ? AND label != ?)
+                )
+                """,
+                (
+                    scrub_text(label),
+                    priority,
+                    run_id,
+                    priority,
+                    priority,
+                    scrub_text(label),
+                ),
+            )
 
     def upsert_session(self, run_id: int, session: Session) -> int:
         source_id = scrub_text(session.source_session_id)
@@ -150,22 +178,25 @@ class Repository:
                     ),
                 )
 
-    def _insert_turn(self, session_id: int, turn: Turn) -> int | None:
+    def _insert_turn(
+        self, session_id: int, turn: Turn, *, turn_id: int | None = None
+    ) -> int | None:
         usage = turn.usage
         if usage is None:
             raise ValueError("A persisted model call must have normalized usage")
         row = self.conn.execute(
             """
             INSERT INTO turns (
-                session_id, turn_index, source_turn_id, timestamp, provider, model,
+                id, session_id, turn_index, source_turn_id, timestamp, provider, model,
                 input_tokens, output_tokens, cached_read_tokens, cache_write_tokens,
                 usage_source, is_compaction, req_blob_id, meta_json, cost_usd,
                 cache_bust_confirmed, cache_bust_reason, cache_bust_jsonpath,
                 cache_bust_diff, cache_bust_wasted_tokens, cache_bust_cost_usd
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (session_id, turn_index) DO NOTHING RETURNING id
             """,
             (
+                turn_id,
                 session_id,
                 turn.turn_index,
                 _text(turn.source_turn_id),

@@ -96,9 +96,11 @@ Point your client to the local proxy. It supports OpenAI Chat
 upstream by default. For a local mock server or CPA, set
 `--upstream http://127.0.0.1:8080` or `BURNDIFF_UPSTREAM`.
 
-When using Kandev and CPA, keep `flow`, `ver`, and `run` the same for all steps of
-a task and vary `stage` among `plan`, `dev`, and `review`. For example, use the
-following endpoint for the planning stage.
+The proxy recognizes Kandev task and workflow headers in user messages. It
+keeps one run per task and prefers the provider's cache key or thread identity
+when assigning sessions. Calls without workflow context or a thread identity
+appear in background runs. To override classification, use explicit tags. For
+example, you can label the planning stage manually.
 
 ```text
 http://127.0.0.1:8787/t/flow=kandev,ver=v12,stage=plan,run=task-42/v1/chat/completions
@@ -117,6 +119,18 @@ the archive. It reads usage through the end of SSE streams, marks truncated JSON
 as `truncated`, and estimates usage offline for OpenAI Chat SSE without usage
 counts. Scrubbing and SQLite writes follow response delivery. Open captured runs
 with `burndiff runs` and `burndiff inspect`.
+
+To apply current classification and cache diagnostics to previously archived
+proxy requests, preview the changes and then run:
+
+```sh
+burndiff reindex --db ~/.burndiff/burndiff.db --dry-run
+burndiff reindex --db ~/.burndiff/burndiff.db
+```
+
+Reindex keeps existing turns and blobs. Calls without an archived request
+retain their run and session. On databases captured before tag provenance was
+stored, overrides are inferred from the recorded non-default tags.
 
 ## Report and compare
 

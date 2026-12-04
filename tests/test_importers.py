@@ -146,12 +146,13 @@ def test_codex_two_responses_one_task_turn_with_mirrored_usage(repo):
         repo,
         """
         SELECT source_turn_id, input_tokens, cached_read_tokens, output_tokens,
-               json_extract(meta_json, '$.turn_id'), is_compaction
+               json_extract(meta_json, '$.turn_id'), is_compaction,
+               json_extract(meta_json, '$.provider_response_id')
         FROM turns ORDER BY turn_index
     """,
     ) == [
-        ("resp_1", 22003, 0, 160, "t1", 0),
-        ("resp_2", 24761, 22144, 54, "t1", 1),
+        ("resp_1", 22003, 0, 160, "t1", 0, "resp_1"),
+        ("resp_2", 24761, 22144, 54, "t1", 1, "resp_2"),
     ]
     blocks = _rows(
         repo,
@@ -292,3 +293,42 @@ def test_import_recovers_after_committing_one_batch(repo, tmp_path, monkeypatch)
         repo, "SELECT turn_index, input_tokens FROM turns ORDER BY turn_index"
     ) == [(n, n) for n in range(18)]
     assert _rows(repo, "SELECT COUNT(*) FROM sessions") == [(1,)]
+
+
+def test_importers_group_kandev_transcripts_by_task_id(repo, tmp_path):
+    from burndiff.analysis.quadratic import workflow_runs
+
+    task = (
+        "Kandev Task ID: task-1\n</kandev-system>\n[WORK — EXECUTE]\nЗаголовок задачи"
+    )
+    records = {
+        Format.CODEX: [
+            {
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": task},
+            }
+        ],
+        Format.ANTIGRAVITY: [{"type": "USER_INPUT", "text": task}],
+        Format.CLAUDE: [
+            {
+                "type": "user",
+                "sessionId": "claude-demo",
+                "message": {"role": "user", "content": task},
+            }
+        ],
+    }
+    run_ids = []
+    for source, prefix in records.items():
+        fixture = FIXTURES / f"{source.value}_sample.jsonl"
+        path = tmp_path / fixture.name
+        path.write_text(
+            "".join(json.dumps(record) + "\n" for record in prefix)
+            + fixture.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        run_ids.append(import_file(repo, path, source).run_id)
+    [run] = workflow_runs(repo.conn)
+    assert run.run_ids == tuple(run_ids)
+    assert run.label == "Заголовок задачи"
+    assert run.run_kind == "kandev"
+    assert run.sources == ("antigravity", "claude", "codex")

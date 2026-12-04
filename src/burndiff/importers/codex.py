@@ -187,6 +187,11 @@ def read_turns(records: Iterable[dict], modern_totals: set[int]) -> Iterator[Tur
         if current is not None:
             yield current
         context_id = string(data.get("turn_id")) or task_turn_id
+        meta = {}
+        if context_id:
+            meta["turn_id"] = context_id
+        if response_id:
+            meta["provider_response_id"] = response_id
         current = Turn(
             session,
             current.turn_index + 1 if current else 0,
@@ -197,7 +202,7 @@ def read_turns(records: Iterable[dict], modern_totals: set[int]) -> Iterator[Tur
             usage=usage,
             is_compaction=compacted,
             blocks=blocks,
-            meta={"turn_id": context_id} if context_id else None,
+            meta=meta or None,
         )
         blocks = []
         compacted = False

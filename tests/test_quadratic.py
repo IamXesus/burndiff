@@ -282,3 +282,141 @@ def test_unknown_cost_marks_only_lifetimes_that_overlap_it(repo, monkeypatch):
         .children["assistant"]
         .cost_known
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_first", [False, True])
+async def test_kandev_dedupe_keeps_partial_codex_blocks_legacy_context_and_neon(
+    tmp_path,
+    proxy_first,
+):
+    import httpx
+
+    from burndiff.analysis.compare import compare, summarize
+    from burndiff.web.app import create_app
+
+    db = tmp_path / "dedupe.db"
+    meta = {"kandev_task_id": "task-1"}
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+
+        def proxy():
+            run_id = repo.upsert_run("proxy", "kandev:task-1", "Task", meta=meta)["id"]
+            for index, (response, count) in enumerate(
+                (
+                    ("resp_1", 100),
+                    ("ctx-1", 150),
+                    ("resp_retry", 175),
+                )
+            ):
+                req_blob_id = repo.store_blob(
+                    {"input": [{"role": "user", "content": response}]}
+                )
+                repo.write_turns(
+                    run_id,
+                    [
+                        Turn(
+                            Session(),
+                            index,
+                            "openai_responses",
+                            source_turn_id=response,
+                            usage=Usage(count, 5),
+                            req_blob_id=req_blob_id,
+                        ),
+                    ],
+                )
+            return run_id
+
+        def codex():
+            run_id = repo.upsert_run("codex", "rollout", "Codex", meta=meta)["id"]
+            responses = [
+                ("resp_1", 101),
+                ("resp_2", 200),
+                *(("ctx-1", count) for count in (11993, 12253, 12399)),
+            ]
+            repo.write_turns(
+                run_id,
+                [
+                    Turn(
+                        Session(),
+                        index,
+                        "openai",
+                        source_turn_id=response,
+                        usage=Usage(count, 5),
+                        blocks=[Block("msg", f"Codex {count}", "user")],
+                        meta={"turn_id": "ctx-1"}
+                        | ({"provider_response_id": response} if index == 0 else {}),
+                    )
+                    for index, (response, count) in enumerate(responses)
+                ],
+            )
+            repo.write_turns(
+                run_id,
+                [
+                    Turn(
+                        Session("overlap-only"),
+                        0,
+                        "openai",
+                        source_turn_id="resp_retry",
+                        usage=Usage(176, 5),
+                        meta={"provider_response_id": "resp_retry"},
+                    )
+                ],
+            )
+            repo.complete_run(run_id, 0)
+            return run_id
+
+        if proxy_first:
+            proxy_id, codex_id = proxy(), codex()
+        else:
+            codex_id, proxy_id = codex(), proxy()
+        neon = repo.upsert_run("antigravity", "neon", "Neon", meta=meta)["id"]
+        repo.write_turns(
+            neon,
+            [
+                Turn(
+                    Session(),
+                    0,
+                    "antigravity",
+                    source_turn_id="resp_1",
+                    usage=Usage(500, 5),
+                    blocks=[Block("msg", "Neon independent", "user")],
+                ),
+            ],
+        )
+        repo.complete_run(neon, 0)
+        [run] = workflow_runs(conn)
+        assert set(run.run_ids) == {proxy_id, codex_id, neon}
+        assert run.sources == ("antigravity", "codex", "proxy")
+        assert run.run_kind == "kandev"
+        burn = analyze_run(conn, run)
+        expected = [100, 150, 175, 200, 500, 11993, 12253, 12399]
+        assert (
+            sorted(
+                turn["input_tokens"]
+                for session in burn.sessions
+                for turn in session.turns
+            )
+            == expected
+        )
+        assert len(burn.sessions) == 3
+        assert {
+            block.preview for session in burn.sessions for block in session.blocks
+        } >= {
+            "Codex 200",
+            "Codex 11993",
+            "Codex 12253",
+            "Codex 12399",
+            "Neon independent",
+        }
+        assert summarize(burn)[0].input_tokens == sum(expected)
+        comparison = compare(conn, str(proxy_id), str(codex_id))
+        assert comparison["a"]["input_tokens"] == sum(expected)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(db)),
+        base_url="http://test",
+    ) as client:
+        response = await client.get(f"/api/runs/{codex_id}/timeline")
+    assert response.status_code == 200
+    assert sorted(turn["input_tokens"] for turn in response.json()["turns"]) == expected
