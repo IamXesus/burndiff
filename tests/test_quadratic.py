@@ -261,3 +261,24 @@ def test_empty_and_zero_usage_never_invent_cost(repo):
     (block,) = run.sessions[0].blocks
     assert block.quadratic_cost_usd == 0
     assert block.run_percent == 100
+
+
+def test_unknown_cost_marks_only_lifetimes_that_overlap_it(repo, monkeypatch):
+    monkeypatch.setattr("burndiff.analysis.quadratic.count_tokens", len)
+    unknown = _turn(0, Usage(10), blocks=[Block("msg", "unknown", "user")])
+    unknown.model = "synthetic-unknown"
+    known_zero = _turn(
+        1, Usage(), compact=True, blocks=[Block("msg", "zero", "assistant")]
+    )
+    run = _import(repo, [unknown, known_zero])
+    first, second = run.sessions[0].blocks
+    assert first.quadratic_cost_usd == second.quadratic_cost_usd == 0.0
+    assert not first.cost_known
+    assert second.cost_known
+    assert not run.flamegraph.cost_known
+    assert (
+        run.flamegraph.children["default"]
+        .children["msg"]
+        .children["assistant"]
+        .cost_known
+    )

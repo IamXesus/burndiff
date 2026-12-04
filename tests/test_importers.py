@@ -53,6 +53,92 @@ def test_antigravity_usage_checkpoint_and_positional_tool_results(repo):
     ]
 
 
+def test_antigravity_real_step_fields_and_error_markers(repo, tmp_path):
+    log = _write(
+        tmp_path / "transcript.jsonl",
+        [
+            {"type": "USER_INPUT", "content": "Check the fixture"},
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-01-01T10:00:00Z",
+                "thinking": "Inspect the fixture",
+                "content": "Checking now",
+                "input_tokens": 14,
+                "output_tokens": 7,
+                "cache_read_tokens": 20,
+            },
+            {"type": "GENERIC", "content": "retry", "status": "ERROR"},
+            {"type": "GENERIC", "content": "timeout", "error": {"code": 1}},
+            {"type": "GENERIC", "content": "failure", "is_error": True},
+            {"type": "GENERIC", "content": "success", "status": "OK", "error": ""},
+            {
+                "step": {
+                    "type": "PLANNER_RESPONSE",
+                    "createdAt": "2026-01-01T10:00:10Z",
+                    "plannerResponse": {"text": "Done"},
+                }
+            },
+        ],
+    )
+    assert import_file(repo, log).source is Format.ANTIGRAVITY
+    assert _rows(repo, "SELECT timestamp FROM turns ORDER BY turn_index") == [
+        ("2026-01-01T10:00:00Z",),
+        ("2026-01-01T10:00:10Z",),
+    ]
+    assert _rows(
+        repo, "SELECT input_tokens, output_tokens FROM turns WHERE turn_index = 0"
+    ) == [
+        (34, 7),
+    ]
+    assert _rows(
+        repo, "SELECT kind, role, preview_200c, is_error FROM blocks ORDER BY id"
+    ) == [
+        ("msg", "user", "Check the fixture", 0),
+        ("thinking", "assistant", "Inspect the fixture", 0),
+        ("msg", "assistant", "Checking now", 0),
+        ("tool_result", "tool", "retry", 1),
+        ("tool_result", "tool", "timeout", 1),
+        ("tool_result", "tool", "failure", 1),
+        ("tool_result", "tool", "success", 0),
+        ("msg", "assistant", "Done", 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("filename", "metadata_key"),
+    [
+        ("codex_sample.jsonl", "turn_id"),
+        ("claude_sample.jsonl", "cache_write_1h_tokens"),
+    ],
+)
+def test_retagged_import_preserves_turn_metadata_and_redacts_run_tags(
+    repo, tmp_path, filename, metadata_key
+):
+    path = FIXTURES / filename
+    if metadata_key == "cache_write_1h_tokens":
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        for record in records:
+            usage = record.get("message", {}).get("usage", {})
+            if usage.get("cache_creation_input_tokens"):
+                usage["cache_creation"] = {"ephemeral_1h_input_tokens": 200}
+        path = _write(tmp_path / filename, records)
+    original = import_file(repo, path, tags={"flow": " example ", "stage": "plan"})
+    before = _rows(repo, "SELECT id, meta_json FROM turns ORDER BY id")
+    assert any(metadata_key in json.loads(meta or "{}") for _, meta in before)
+    repeat = import_file(repo, path, tags={"stage": "dev", "run": "sk-fixture-secret"})
+    assert repeat.run_id == original.run_id
+    assert repeat.already_imported and repeat.tags_updated
+    assert _rows(repo, "SELECT id, meta_json FROM turns ORDER BY id") == before
+    [(label, meta)] = _rows(repo, "SELECT label, meta_json FROM runs")
+    assert label == "[REDACTED]"
+    assert json.loads(meta) == {
+        "tags": {"flow": "example", "stage": "dev", "run": "[REDACTED]"}
+    }
+    old_dump = tuple(repo.conn.iterdump())
+    assert not import_file(repo, path).tags_updated
+    assert tuple(repo.conn.iterdump()) == old_dump
+
+
 def test_codex_two_responses_one_task_turn_with_mirrored_usage(repo):
     result = import_file(repo, FIXTURES / "codex_sample.jsonl")
     assert result.source is Format.CODEX

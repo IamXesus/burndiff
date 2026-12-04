@@ -9,16 +9,27 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import accumulate, groupby
 
-from burndiff.ir.models import Usage
 from burndiff.ir.repo import Repository
-from burndiff.ir.scrub import content_text
+from burndiff.ir.scrub import REDACTED, content_text
 from burndiff.ir.tokens import count_tokens
 
-from .pricing import cost_usd
+from .pricing import (
+    PricingCatalog,
+    load_pricing,
+    price_for,
+    resolve_bust_cost,
+    resolve_turn_cost,
+)
 from .prompt import prompt_blocks
 
 TOOL_OUTPUTS = {"tool_result", "file_read"}
 DEFAULT_STAGE = "default"
+TURN_CONTEXT_SQL = """
+    COALESCE(json_extract(t.meta_json, '$.tags.stage'),
+             json_extract(r.meta_json, '$.tags.stage'), ?) AS stage,
+    COALESCE(json_extract(t.meta_json, '$.cache_write_1h_tokens'), 0) AS cache_write_1h,
+    json_extract(t.meta_json, '$.latency_ms') AS latency_ms
+"""
 
 
 @dataclass(frozen=True)
@@ -35,7 +46,7 @@ class WorkflowRun:
 
 
 def workflow_runs(conn: sqlite3.Connection) -> list[WorkflowRun]:
-    """Recover the workflow identity of P2 captures, whose rows are stage-scoped."""
+    """Group stage-scoped rows by their workflow run identity."""
     rows = conn.execute(
         """
         SELECT r.id, r.source, r.source_key, r.label,
@@ -51,13 +62,19 @@ def workflow_runs(conn: sqlite3.Connection) -> list[WorkflowRun]:
     groups = defaultdict(list)
     for row in rows:
         tags = json.loads(row["tags"] or "{}")
-        flow, version = tags.get("flow"), tags.get("ver")
+        flow, version, run = (tags.get(name) for name in ("flow", "ver", "run"))
         key = row["id"]
-        if row["source"] == "proxy" and flow and version and tags.get("run"):
-            scope = {k: v for k, v in tags.items() if k != "session"}
-            # Redacted tags cannot always establish that two captures share a run.
-            if _digest(content_text(scope)) == row["source_key"]:
-                key = ("proxy", flow, version, tags["run"])
+        if row["source"] == "proxy":
+            if flow and version and run:
+                scope = {k: v for k, v in tags.items() if k != "session"}
+                # Redacted tags cannot always establish that two captures share a run.
+                if _digest(content_text(scope)) == row["source_key"]:
+                    key = ("proxy", flow, version, run)
+        elif all(
+            isinstance(tag, str) and tag.strip() and REDACTED not in tag
+            for tag in (flow, version, run)
+        ):
+            key = ("import", flow, version, run)
         groups[key].append((row, flow, version))
     return [
         WorkflowRun(
@@ -90,13 +107,23 @@ class BlockBurn:
     quadratic_cost_usd: float = 0
     session_percent: float = 0
     run_percent: float = 0
+    cost_known: bool = True
+    turns_alive: int = 0
+
+    @property
+    def category(self) -> str:
+        return "system" if self.kind == "msg" and self.role == "system" else self.kind
+
+    @property
+    def name(self) -> str:
+        return self.target_path or self.tool_name or self.role or self.kind
 
 
 @dataclass
 class SessionBurn:
     id: int
     is_sidechain: bool
-    turns: list[sqlite3.Row]
+    turns: list[dict]
     blocks: list[BlockBurn]
 
     @property
@@ -111,11 +138,13 @@ class FlameNode:
     quadratic_tokens: int = 0
     quadratic_cost_usd: float = 0
     children: dict[str, "FlameNode"] = field(default_factory=dict)
+    cost_known: bool = True
 
     def add(self, block: BlockBurn, path: tuple[str, ...]) -> None:
         self.direct_tokens += block.direct_tokens
         self.quadratic_tokens += block.quadratic_tokens
         self.quadratic_cost_usd += block.quadratic_cost_usd
+        self.cost_known &= block.cost_known
         if path:
             name, *tail = path
             self.children.setdefault(name, FlameNode(name)).add(block, tuple(tail))
@@ -134,7 +163,7 @@ def _digest(text: str) -> str:
 
 def _lifetimes(
     repo: Repository,
-    turns: list[sqlite3.Row],
+    turns: list[dict],
     source: str,
 ) -> list[BlockBurn]:
     positions = {turn["turn_index"]: i for i, turn in enumerate(turns)}
@@ -245,7 +274,9 @@ def _lifetimes(
     return blocks
 
 
-def _attribute(turns: list[sqlite3.Row], blocks: list[BlockBurn]) -> None:
+def _attribute(
+    turns: list[dict], blocks: list[BlockBurn], catalog: PricingCatalog
+) -> None:
     indices = [turn["turn_index"] for turn in turns]
     positions = {index: i for i, index in enumerate(indices)}
     changes = [0] * (len(turns) + 1)
@@ -255,32 +286,41 @@ def _attribute(turns: list[sqlite3.Row], blocks: list[BlockBurn]) -> None:
         changes[start] += block.direct_tokens
         changes[stop] -= block.direct_tokens
 
-    rates = []
+    rates, unknown = [], []
     for turn, observed in zip(turns, accumulate(changes), strict=False):
-        usage = Usage(
-            turn["input_tokens"],
-            0,
-            turn["cached_read_tokens"],
-            turn["cache_write_tokens"],
-            turn["usage_source"],
-        )
-        cost = cost_usd(turn["model"], usage, max(0, turn["cache_write_1h"]))
+        cost = turn["cost_usd"]
+        unknown.append(cost is None)
+        input_tokens, output_tokens = turn["input_tokens"], turn["output_tokens"]
+        input_cost = 0.0
+        if cost is not None and input_tokens:
+            price = price_for(turn["model"], input_tokens, catalog)
+            if price is not None:
+                input_cost = max(0.0, cost - output_tokens * price.output / 1_000_000)
+            else:
+                input_cost = cost * input_tokens / (input_tokens + output_tokens)
         # Blend the actual cache buckets, and bound attributed spend by billed input
         # when reconstructed content estimates exceed the provider's input total.
-        denominator = max(usage.input_tokens, observed)
-        rates.append(max(0, cost or 0) / denominator if denominator else 0)
+        denominator = max(input_tokens, observed)
+        rates.append(input_cost / denominator if denominator else 0)
     cumulative_rates = list(accumulate(rates, initial=0.0))
+    cumulative_unknown = list(accumulate(unknown, initial=0))
 
     for block in blocks:
         start = positions[block.first_seen_turn]
         stop = bisect_right(indices, block.last_seen_turn)
-        block.quadratic_tokens = block.direct_tokens * (stop - start)
+        block.turns_alive = stop - start
+        block.quadratic_tokens = block.direct_tokens * block.turns_alive
+        block.cost_known = cumulative_unknown[stop] == cumulative_unknown[start]
         block.quadratic_cost_usd = block.direct_tokens * (
             cumulative_rates[stop] - cumulative_rates[start]
         )
 
 
-def analyze_run(conn: sqlite3.Connection, run: WorkflowRun) -> RunBurn:
+def analyze_run(
+    conn: sqlite3.Connection, run: WorkflowRun, catalog: PricingCatalog | None = None
+) -> RunBurn:
+    if catalog is None:
+        catalog = load_pricing()
     placeholders = ", ".join("?" for _ in run.run_ids)
     rows = conn.execute(
         f"""
@@ -288,10 +328,9 @@ def analyze_run(conn: sqlite3.Connection, run: WorkflowRun) -> RunBurn:
                t.input_tokens, t.output_tokens, t.cached_read_tokens, t.cache_write_tokens,
                t.usage_source, t.cost_usd, t.is_compaction, t.req_blob_id, t.cache_bust_confirmed,
                t.cache_bust_reason, t.cache_bust_jsonpath, t.cache_bust_wasted_tokens,
-               t.cache_bust_cost_usd, s.is_sidechain,
-               COALESCE(json_extract(t.meta_json, '$.cache_write_1h_tokens'), 0) AS cache_write_1h,
-               COALESCE(json_extract(t.meta_json, '$.tags.stage'), ?) AS stage
+               t.cache_bust_cost_usd, s.is_sidechain, {TURN_CONTEXT_SQL}
         FROM turns AS t JOIN sessions AS s ON s.id = t.session_id
+        JOIN runs AS r ON r.id = s.run_id
         WHERE s.run_id IN ({placeholders}) ORDER BY s.id, t.turn_index
         """,
         (DEFAULT_STAGE, *run.run_ids),
@@ -300,16 +339,22 @@ def analyze_run(conn: sqlite3.Connection, run: WorkflowRun) -> RunBurn:
     sessions = []
     flamegraph = FlameNode(run.label)
     for session_id, group in groupby(rows, key=lambda row: row["session_id"]):
-        turns = list(group)
+        turns = [
+            dict(
+                row,
+                cost_usd=resolve_turn_cost(row, catalog),
+                cache_bust_cost_usd=resolve_bust_cost(row, catalog),
+            )
+            for row in group
+        ]
         blocks = _lifetimes(repo, turns, run.source)
-        _attribute(turns, blocks)
+        _attribute(turns, blocks, catalog)
         session = SessionBurn(session_id, bool(turns[0]["is_sidechain"]), turns, blocks)
         sessions.append(session)
         total = session.quadratic_tokens
         for block in blocks:
             block.session_percent = 100 * block.quadratic_tokens / total if total else 0
-            name = block.target_path or block.tool_name or block.role or block.kind
-            flamegraph.add(block, (block.stage, block.kind, name))
+            flamegraph.add(block, (block.stage, block.kind, block.name))
         for turn in turns:
             flamegraph.children.setdefault(turn["stage"], FlameNode(turn["stage"]))
 

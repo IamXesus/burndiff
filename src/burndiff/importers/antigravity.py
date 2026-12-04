@@ -79,7 +79,15 @@ def read_turns(records: Iterable[dict]) -> Iterator[Turn]:
                 current.turn_index + 1 if current else 0,
                 "antigravity",
                 source_turn_id=string(step.get("id")),
-                timestamp=string(record.get("timestamp") or step.get("timestamp")),
+                timestamp=next(
+                    (
+                        value
+                        for key in ("timestamp", "created_at", "createdAt")
+                        for item in (record, step)
+                        if (value := string(item.get(key)))
+                    ),
+                    None,
+                ),
                 model=string(data.get("model") or step.get("model")),
                 usage=_usage(data, step),
                 is_compaction=compacted,
@@ -87,15 +95,30 @@ def read_turns(records: Iterable[dict]) -> Iterator[Turn]:
             )
             compacted = False
             queued = []
-            text = data.get("text", data.get("response"))
+            text = (
+                data.get("text")
+                or data.get("response")
+                or data.get("content")
+                or step.get("content")
+            )
+            if thinking := data.get("thinking") or step.get("thinking"):
+                current.blocks.append(
+                    Block("thinking", text_parts(thinking), "assistant")
+                )
             if text is not None:
                 current.blocks.append(Block("msg", text_parts(text), "assistant"))
             calls = deque(_calls(data.get("tool_calls", data.get("toolCalls"))))
             current.blocks.extend(calls)
         elif kind == "USER_INPUT":
-            data = step.get("user_input", step.get("userInput", step.get("text")))
+            data = (
+                step.get("user_input")
+                or step.get("userInput")
+                or step.get("text")
+                or step.get("content")
+            )
             if data is not None:
-                queued.append(Block("msg", obj(data).get("text", data), "user"))
+                text = obj(data).get("text", obj(data).get("content", data))
+                queued.append(Block("msg", text_parts(text), "user"))
         elif kind == "CHECKPOINT":
             if current is None:
                 compacted = True
@@ -117,7 +140,12 @@ def read_turns(records: Iterable[dict]) -> Iterator[Turn]:
                     target_path=path,
                     tool_name=call.tool_name if call else None,
                     args=call.args if call else None,
-                    is_error=fields.get("is_error") is True,
+                    is_error=any(
+                        item.get("is_error") is True
+                        or item.get("status") == "ERROR"
+                        or bool(item.get("error"))
+                        for item in (fields, step)
+                    ),
                 )
             )
 
