@@ -14,13 +14,13 @@ Download the wheel from the `python-distributions` CI artifact or build it from
 source. The wheel requires Python 3.12 or later and includes the web UI.
 
 ```sh
-uvx --from ./dist/burndiff-0.3.1-py3-none-any.whl burndiff --version
-uvx --from ./dist/burndiff-0.3.1-py3-none-any.whl burndiff demo
+uvx --from ./dist/burndiff-0.3.2-py3-none-any.whl burndiff --version
+uvx --from ./dist/burndiff-0.3.2-py3-none-any.whl burndiff demo
 ```
 
-The version command prints `0.3.1`. Add `--offline` to `uvx` once the required
+The version command prints `0.3.2`. Add `--offline` to `uvx` once the required
 Python environment and dependencies are cached. To install into an active Python
-environment, run `pip install ./dist/burndiff-0.3.1-py3-none-any.whl`.
+environment, run `pip install ./dist/burndiff-0.3.2-py3-none-any.whl`.
 
 The demo seeds two synthetic runs, `v1` and `v2`. Open Overview at
 http://127.0.0.1:8788, then open a run from Runs or select both versions in
@@ -241,6 +241,11 @@ counts tokens spent resending tool results.
 
 ### Web UI
 
+For an existing database, run `burndiff materialize --db ~/.burndiff/burndiff.db`
+before opening the updated dashboard. This fills in historical block token
+counts and builds the SQLite summaries. New captures refresh the summaries
+incrementally. It is safe to repeat the command.
+
 Overview shows usage, spend, cache hits, and estimated savings. Runs lists
 task and thread histories with search and sorting. Filter by source, model,
 or time period in the sidebar. The UI offers English and Russian plus dark
@@ -270,6 +275,7 @@ The API schema is available at `/openapi.json`. All routes below use `GET`.
 
 | Route | Result |
 | --- | --- |
+| `/api/meta` | Available sources and models, and whether the database contains visible runs |
 | `/api/overview` | Token and cost totals, trend, run rankings, and estimated savings |
 | `/api/runs` | Runs with canonical IDs |
 | `/api/runs/{run_id}` | Run metrics, stages, budget, flamegraph, findings, and sessions |

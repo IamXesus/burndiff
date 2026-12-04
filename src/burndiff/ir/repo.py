@@ -14,6 +14,7 @@ from burndiff.analysis.pricing import PricingCatalog, cost_usd, load_pricing
 from .classify import digest
 from .models import Session, Turn, Usage
 from .scrub import content_text, scrub, scrub_text
+from .tokens import count_tokens
 from .watch_batch import WatchAck, WatchBatch
 
 
@@ -29,6 +30,15 @@ def _identity_key(value: str) -> str:
             ":" + hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()
         )
     return cleaned
+
+
+def is_expanded_call(row: sqlite3.Row) -> bool:
+    columns = row.keys()
+    return (
+        row["kind"] == "tool_call"
+        and row["token_count"] is not None
+        and ("token_count_estimated" not in columns or not row["token_count_estimated"])
+    )
 
 
 class Repository:
@@ -119,6 +129,9 @@ class Repository:
     def write_turns(self, run_id: int, turns: Sequence[Turn]) -> None:
         # Prepare redacted, compressed payloads before taking the SQLite writer lock.
         rows = [(turn, self._prepare_blocks(turn)) for turn in turns]
+        self._write_prepared_turns(run_id, rows)
+
+    def _write_prepared_turns(self, run_id: int, rows: Sequence[tuple[Turn, list[tuple]]]) -> None:
         with self._transaction():
             session_ids = {}
             for turn, blocks in rows:
@@ -134,6 +147,8 @@ class Repository:
         rows = []
         for index, block in enumerate(turn.blocks):
             text = content_text(scrub(block.content))
+            estimated = block.token_count is None
+            tokens = (count_tokens(text) if text else 0) if estimated else block.token_count
             data = text.encode("utf-8")
             args_hash = None
             if block.args is not None:
@@ -152,7 +167,8 @@ class Repository:
                     text[:200],
                     self.compressor.compress(data),
                     len(data),
-                    block.token_count,
+                    tokens,
+                    estimated,
                 )
             )
         return rows
@@ -163,8 +179,8 @@ class Repository:
             INSERT INTO blocks (
                 turn_id, block_index, kind, role, content_hash, first_seen_turn,
                 last_seen_turn, target_path, tool_name, args_hash, is_error,
-                preview_200c, blob_id, token_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                preview_200c, blob_id, token_count, token_count_estimated
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 (
@@ -182,8 +198,9 @@ class Repository:
                     preview,
                     self._blob(digest, payload, size),
                     count,
+                    estimated,
                 )
-                for index, kind, role, digest, path, tool, args_hash, error, preview, payload, size, count in rows
+                for index, kind, role, digest, path, tool, args_hash, error, preview, payload, size, count, estimated in rows
             ),
         )
 

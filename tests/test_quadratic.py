@@ -435,6 +435,7 @@ def test_proxy_provider_archives_recover_schema_call_and_file_result(
 def test_four_turn_uncached_then_fully_cached_cost(repo, monkeypatch):
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", "")
     monkeypatch.setattr("burndiff.analysis.quadratic.count_tokens", lambda _: 1000)
+    monkeypatch.setattr("burndiff.ir.repo.count_tokens", lambda _: 1000)
     run = _import(
         repo,
         [
@@ -453,6 +454,7 @@ def test_compaction_excludes_boundary_from_prior_blocks_and_handles_index_gaps(
     repo, monkeypatch
 ):
     monkeypatch.setattr("burndiff.analysis.quadratic.count_tokens", lambda _: 10)
+    monkeypatch.setattr("burndiff.ir.repo.count_tokens", lambda _: 10)
     run = _import(
         repo,
         [
@@ -478,6 +480,7 @@ def test_partial_hit_blends_both_write_tiers_and_caps_input_budget(
     repo, monkeypatch, extra_block, expected
 ):
     monkeypatch.setattr("burndiff.analysis.quadratic.count_tokens", len)
+    monkeypatch.setattr("burndiff.ir.repo.count_tokens", len)
     run = _import(
         repo,
         [
@@ -507,6 +510,7 @@ def test_empty_and_zero_usage_never_invent_cost(repo):
 
 def test_unknown_cost_marks_only_lifetimes_that_overlap_it(repo, monkeypatch):
     monkeypatch.setattr("burndiff.analysis.quadratic.count_tokens", len)
+    monkeypatch.setattr("burndiff.ir.repo.count_tokens", len)
     unknown = _turn(0, Usage(10), blocks=[Block("msg", "unknown", "user")])
     unknown.model = "synthetic-unknown"
     known_zero = _turn(

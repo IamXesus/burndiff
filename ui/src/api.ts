@@ -315,6 +315,12 @@ export interface RunSummary extends Run, UsageSummary {
   waste_tokens?: number;
 }
 
+export interface DashboardMeta {
+  has_runs: boolean;
+  sources: string[];
+  models: string[];
+}
+
 export interface Overview {
   totals: UsageSummary & { runs: number };
   timeseries: (UsageSummary & { timestamp: string })[];

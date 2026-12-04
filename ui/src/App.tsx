@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { type Filters, type RunSummary, useResource } from "./api";
+import { useEffect, useState } from "react";
+import { type DashboardMeta, type Filters, type RunSummary, useResource } from "./api";
 import { Sidebar } from "./components/Sidebar";
 import { COPY, DASHBOARD, readInitialLang, readInitialTheme, safeStorageSet } from "./i18n";
 import { ComparePage } from "./pages/ComparePage";
@@ -21,6 +21,7 @@ function readRoute(): Route {
 
 const DEFAULT_FILTERS: Filters = { source: "", model: "", period: "all", hideNoise: true };
 const EMPTY_RUNS: RunSummary[] = [];
+const EMPTY_FACETS: string[] = [];
 
 function isNoise(run: RunSummary) {
   return run.is_single_turn || run.run_kind === "background";
@@ -32,13 +33,12 @@ export function App() {
   const [theme, setTheme] = useState(readInitialTheme);
   const [filters, setFilters] = useState(DEFAULT_FILTERS);
   const [lastRun, setLastRun] = useState<number | null>(null);
-  const runs = useResource<RunSummary[]>("/api/runs");
+  const meta = useResource<DashboardMeta>("/api/meta");
+  const needsRuns = route.page === "compare" || route.page === "legacy";
+  const runs = useResource<RunSummary[]>(needsRuns ? "/api/runs" : null);
   const readyRuns = runs.status === "ready" ? runs.data : EMPTY_RUNS;
+  const facets = meta.status === "ready" ? meta.data : null;
   const t = DASHBOARD[lang];
-  const facets = useMemo(() => ({
-    sources: [...new Set(readyRuns.flatMap((run) => run.sources ?? [run.source]))].sort(),
-    models: [...new Set(readyRuns.flatMap((run) => run.models ?? []))].sort(),
-  }), [readyRuns]);
 
   useEffect(() => {
     const onHash = () => setRoute(readRoute());
@@ -94,12 +94,12 @@ export function App() {
         document.getElementById("main-content")?.focus();
       }}>{COPY[lang].skipToContent}</a>
       <Sidebar page={route.page} filters={filters} onFilters={setFilters}
-        sources={facets.sources} models={facets.models} lang={lang} theme={theme}
+        sources={facets?.sources ?? EMPTY_FACETS} models={facets?.models ?? EMPTY_FACETS} lang={lang} theme={theme}
         onLang={() => setLang((value) => value === "en" ? "ru" : "en")}
         onTheme={() => setTheme((value) => value === "dark" ? "light" : "dark")} />
       <main id="main-content" className={id !== undefined ? "main-shell trace-shell" : "main-shell"} tabIndex={-1}>
         {route.page === "overview" && <OverviewPage filters={filters} lang={lang}
-          emptyDatabase={runs.status === "ready" && readyRuns.length === 0}
+          emptyDatabase={facets?.has_runs === false}
           onClear={() => setFilters(DEFAULT_FILTERS)} />}
         {route.page === "runs" && <RunsPage filters={filters} lang={lang} onClear={() => setFilters(DEFAULT_FILTERS)} />}
         {route.page === "compare" && (runs.status === "ready" ? (

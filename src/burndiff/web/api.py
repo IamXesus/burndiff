@@ -1,4 +1,4 @@
-"""Expose existing workflow analysis over read-only SQLite snapshots."""
+"""Expose workflow analysis over SQLite snapshots."""
 
 import sqlite3
 from collections.abc import Iterator
@@ -7,17 +7,17 @@ from dataclasses import asdict
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 
 from burndiff.analysis.compare import compare, summarize
-from burndiff.analysis.detectors import (
-    FindingImpact,
-    file_reread,
-    schema_tax,
-    thrashing_loop,
-    tool_output_explosion,
+from burndiff.analysis.findings import _findings
+from burndiff.analysis.overview import (
+    Period,
+    bust_budget_tokens,
+    read_slice,
+    summarize_slice,
 )
 from burndiff.analysis.pricing import (
-    CostAccumulator,
     PricingCatalog,
     load_pricing,
     resolve_bust_cost,
@@ -37,15 +37,14 @@ from burndiff.analysis.quadratic import (
     run_turn_pairs,
     workflow_runs,
 )
+from burndiff.analysis.read_model import (
+    query_meta,
+    query_overview,
+    query_runs,
+    refresh_read_model,
+)
 from burndiff.ir.db import connect
 
-from .overview import (
-    Period,
-    bust_budget_tokens,
-    overview_budget,
-    read_slice,
-    summarize_slice,
-)
 from .trace import bounded, payload_blocks, trace_tree
 
 router = APIRouter(prefix="/api")
@@ -114,65 +113,40 @@ def runs(
     period: Period = "all",
     hide_noise: bool = False,
     q: str = "",
+    request: Request = None,
 ) -> list[dict]:
+    q = q.strip().casefold()
+    if request is not None:
+        return JSONResponse(
+            query_runs(
+                conn, load_pricing(), source, model, period, hide_noise, q,
+                refresh=getattr(request.app.state, "schedule_refresh", None),
+            )
+        )
     slices, _ = read_slice(
-        conn, load_pricing(), source, model, period, hide_noise, q.strip().casefold()
+        conn, load_pricing(), source, model, period, hide_noise, q
     )
     return [summarize_slice(entry) for entry in slices]
 
 
-@router.get("/overview")
+@router.get("/meta")
+def meta(conn: Db) -> dict:
+    return query_meta(conn, load_pricing())
+
+
+@router.get("/overview", response_model=dict)
 def overview(
     conn: Db,
+    request: Request,
     source: str | None = None,
     model: str | None = None,
     period: Period = "all",
     hide_noise: bool = True,
-) -> dict:
+) -> JSONResponse:
     catalog = load_pricing()
-    slices, facets = read_slice(conn, catalog, source, model, period, hide_noise)
-    totals, series = overview_budget(slices, period)
-    costs = CostAccumulator()
-    saved = 0
-    summaries = []
-    for entry in slices:
-        if not entry.turns:
-            continue
-        burn = analyze_run(
-            conn, entry.run, catalog, turn_ids={row["id"] for row in entry.turns}
-        )
-        _, _, waste = _findings(burn, total_costs=costs)
-        saved += waste["tokens"]
-        summaries.append(dict(summarize_slice(entry), waste_tokens=waste["tokens"]))
-    return {
-        "totals": totals,
-        "timeseries": series,
-        "facets": facets,
-        "top_runs": sorted(
-            summaries,
-            key=lambda row: (
-                row["cost_usd"] is not None,
-                row["cost_usd"] or 0,
-                row["cache_busts_count"],
-                row["waste_tokens"],
-            ),
-            reverse=True,
-        )[:10],
-        "problem_runs": sorted(
-            (
-                row
-                for row in summaries
-                if row["waste_tokens"] or row["cache_busts_count"]
-            ),
-            key=lambda row: (
-                row["waste_tokens"],
-                row["cache_bust_wasted_tokens"],
-                row["cache_busts_count"],
-            ),
-            reverse=True,
-        )[:10],
-        "waste_summary": _savings_payload(saved, costs),
-    }
+    db = request.app.state.db
+    refresh_read_model(db, catalog)
+    return JSONResponse(query_overview(conn, catalog, source, model, period, hide_noise, db=db))
 
 
 @router.get("/runs/{run_id}")
@@ -385,174 +359,6 @@ def turn_detail(turn_id: int, conn: Db) -> dict:
 def findings(run_id: int, conn: Db) -> dict:
     payload, _, _ = _findings(_burn(conn, run_id))
     return payload
-
-
-def _impact_payload(item: FindingImpact) -> dict:
-    return {
-        "saved_tokens": item.saved_tokens,
-        "saved_cost_usd": item.saved_cost_usd,
-        "stage": item.stage,
-        "stages": item.stages,
-        "turns": item.turns,
-        "preview": item.preview,
-        "category": item.category,
-    }
-
-
-def _waste_summary(
-    burn: RunBurn, savings: dict[int, int], total_costs: CostAccumulator | None
-) -> dict:
-    saved_tokens = priced = unpriced = 0
-    known_cost = 0.0
-    for session in burn.sessions:
-        ranges = []
-        for block in session.blocks:
-            if tokens := savings.get(id(block), 0):
-                saved_tokens += tokens
-                known_cost += block.quadratic_cost_usd * (
-                    tokens / block.quadratic_tokens
-                )
-                ranges.append((block.first_seen_turn, block.last_seen_turn))
-        if not ranges:
-            continue
-        windows = iter(ranges)  # Session blocks are ordered by first_seen_turn.
-        interval = next(windows, None)
-        end = -1
-        for turn in session.turns:
-            index = turn["turn_index"]
-            while interval is not None and interval[0] <= index:
-                end = max(end, interval[1])
-                interval = next(windows, None)
-            if index <= end:
-                if turn["cost_usd"] is None:
-                    unpriced += 1
-                else:
-                    priced += 1
-    costs = CostAccumulator()
-    costs.add_cost(known_cost, turns=priced)
-    costs.add_cost(None, turns=unpriced)
-    if total_costs is not None:
-        total_costs.add_cost(known_cost, turns=priced)
-        total_costs.add_cost(None, turns=unpriced)
-    return _savings_payload(saved_tokens, costs)
-
-
-def _savings_payload(saved_tokens: int, costs: CostAccumulator) -> dict:
-    return {
-        "tokens": saved_tokens,
-        "cost_usd": costs.cost_usd,
-        "unpriced_turns": costs.unpriced_turns,
-        "cost_partial": costs.cost_partial,
-    }
-
-
-def _findings(
-    burn: RunBurn,
-    waste_blocks: set[int] | None = None,
-    *,
-    total_costs: CostAccumulator | None = None,
-) -> tuple[dict, list[dict], dict]:
-    explosions = sorted(
-        tool_output_explosion(burn),
-        key=lambda finding: -finding.block.quadratic_tokens,
-    )
-    rereads = file_reread(burn)
-    loops = thrashing_loop(burn)
-    schemas = schema_tax(burn)
-    payload = {
-        "tool_output_explosion": [
-            {
-                "stage": item.block.stage,
-                "location": item.block.name,
-                "category": item.block.category,
-                "preview": item.block.preview,
-                "quadratic_tokens": item.block.quadratic_tokens,
-                "saved_tokens": item.saved_tokens,
-                "saved_cost_usd": item.saved_cost_usd,
-                "direct_tokens": item.direct_tokens,
-                "turns": item.turns,
-                "first_seen_turn": item.first_seen_turn,
-                "last_seen_turn": item.last_seen_turn,
-                "session_percent": item.session_percent,
-                "run_percent": item.run_percent,
-            }
-            for item in explosions
-        ],
-        "file_reread": [
-            {
-                "target_path": item.target_path,
-                "count": item.count,
-                "post_compaction": item.post_compaction,
-                "cross_subagent": item.cross_subagent,
-                **_impact_payload(item),
-            }
-            for item in rereads
-        ],
-        "thrashing_loop": [
-            {
-                "tool_name": item.tool_name,
-                "count": len(item.calls),
-                "repeated_args": item.repeated_args,
-                **_impact_payload(item),
-            }
-            for item in loops
-        ],
-        "schema_tax": [
-            {
-                "session_id": item.session_id,
-                "input_percent": item.input_percent,
-                "unused_tools": item.unused_tools,
-                **_impact_payload(item),
-            }
-            for item in schemas
-        ],
-    }
-    tags: dict[int, list[str]] = {}
-    savings: dict[int, int] = {}
-
-    for item in explosions:
-        key = id(item.block)
-        tags[key] = ["tool_output_explosion"]
-        savings[key] = item.saved_tokens
-    for name, items, block_field in (
-        ("file_reread", rereads, "reads"),
-        ("thrashing_loop", loops, "calls"),
-        ("schema_tax", schemas, "schemas"),
-    ):
-        for item in items:
-            for block in getattr(item, block_field):
-                tags.setdefault(id(block), []).append(name)
-            for block in item.saved_blocks:
-                savings[id(block)] = block.quadratic_tokens
-
-    blocks = sorted(
-        (block for session in burn.sessions for block in session.blocks),
-        key=lambda block: (
-            -block.quadratic_tokens,
-            block.stage,
-            block.category,
-            block.name,
-        ),
-    )
-    if waste_blocks is not None:
-        waste_blocks.update(key for key, tokens in savings.items() if tokens)
-    culprits = [
-        {
-            "stage": block.stage,
-            "category": block.category,
-            "name": block.name,
-            "direct_tokens": block.direct_tokens,
-            "turns_alive": block.turns_alive,
-            "quadratic_tokens": block.quadratic_tokens,
-            "quadratic_cost_usd": block.quadratic_cost_usd
-            if block.cost_known
-            else None,
-            "run_percent": block.run_percent,
-            "tags": tags.get(id(block), []),
-        }
-        for block in blocks
-    ]
-    return payload, culprits, _waste_summary(burn, savings, total_costs)
 
 
 @router.get("/compare")

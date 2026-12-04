@@ -6,13 +6,12 @@ from dataclasses import asdict
 from hashlib import sha256
 
 from burndiff.analysis.compare import Metrics
+from burndiff.analysis.overview import timestamp
 from burndiff.analysis.prompt import prompt_blocks
 from burndiff.analysis.quadratic import RunBurn
 from burndiff.importers.base import obj, split_images
-from burndiff.ir.repo import Repository
+from burndiff.ir.repo import Repository, is_expanded_call
 from burndiff.ir.scrub import content_text, scrub, scrub_text
-
-from .overview import timestamp
 
 PREVIEW_BYTES = 16 * 1024
 
@@ -71,20 +70,19 @@ def stored_blocks(conn, turn_ids: list[int]) -> dict[int, list[dict]]:
     placeholders = ", ".join("?" for _ in turn_ids)
     rows = conn.execute(
         f"""
-        SELECT id, turn_id, kind, role, content_hash, args_hash, target_path, tool_name,
-               is_error, preview_200c AS preview, blob_id, token_count,
-               token_count AS direct_tokens
+        SELECT *, preview_200c AS preview, token_count AS direct_tokens
         FROM blocks WHERE turn_id IN ({placeholders}) ORDER BY turn_id, block_index
         """,
         turn_ids,
     )
+    fields = (
+        "id", "turn_id", "kind", "role", "content_hash", "args_hash", "target_path",
+        "tool_name", "is_error", "preview", "blob_id", "token_count", "direct_tokens",
+    )
     by_id = defaultdict(list)
     for row in rows:
         by_id[row["turn_id"]].append(
-            dict(
-                row,
-                from_exec=row["kind"] == "tool_call" and row["token_count"] is not None,
-            )
+            {**{field: row[field] for field in fields}, "from_exec": is_expanded_call(row)}
         )
     return by_id
 

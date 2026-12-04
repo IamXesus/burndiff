@@ -1,4 +1,4 @@
-# Обновление burndiff до v0.3.0 на VM127
+# Обновление burndiff до v0.3.2 на VM127
 
 Runbook для согласованного окна Production. Целевая VM — `192.168.3.127`,
 UI — `192.168.3.127:18788`, база на хосте — `/opt/burndiff/data/burndiff.db`.
@@ -13,7 +13,7 @@ UI — `192.168.3.127:18788`, база на хосте — `/opt/burndiff/data/b
    upstream и подключение базы. Оба контейнера должны видеть ту же базу
    (обычно `/opt/burndiff/data:/data`, путь в контейнере `/data/burndiff.db`).
    Сверьте владельца и права каталога и файла. Нужно место для нового образа,
-   снимка БД, восстановленной копии, временной БД reindex и роста WAL.
+   снимка БД, восстановленной копии и роста WAL.
 2. Сохраните текущие Compose-файлы, параметры проекта и ссылки на файлы
    окружения в защищённом каталоге. Закрепите каждый текущий image ID отдельным
    локальным тегом для отката (`docker image tag IMAGE_ID ROLLBACK_TAG`).
@@ -22,7 +22,7 @@ UI — `192.168.3.127:18788`, база на хосте — `/opt/burndiff/data/b
    путь в `release_checkout`. Собрать и проверить версию можно до окна записи.
 
    ```sh
-   release_image="burndiff:0.3.0-$(git -C "$release_checkout" rev-parse --short HEAD)"
+   release_image="burndiff:0.3.2-$(git -C "$release_checkout" rev-parse --short HEAD)"
    docker build -t "$release_image" "$release_checkout"
    docker run --rm --network none "$release_image" --version
    ```
@@ -86,7 +86,7 @@ with closing(sqlite3.connect(uri, uri=True)) as reader:
 set -eu
 umask 077
 db=/opt/burndiff/data/burndiff.db
-backup_dir=$(mktemp -d /opt/burndiff/backup-v0.3.0.XXXXXX)
+backup_dir=$(mktemp -d /opt/burndiff/backup-v0.3.2.XXXXXX)
 backup="$backup_dir/burndiff.db"
 python3 ./sqlite-snapshot.py "$db" "$backup"
 sha256sum "$backup" > "$backup.sha256"
@@ -95,27 +95,19 @@ sha256sum "$backup" > "$backup.sha256"
 Запишите путь снимка и контрольные числа. При ошибке снимка оставьте
 релизные изменения отложенными и выясните причину.
 
-## 3. Выполнить reindex и запустить новую версию
+## 3. Материализовать обзор и запустить новую версию
 
 Пока писатели остановлены, используйте релизную конфигурацию для одноразового
 контейнера. Он получит тот же путь к БД и тот же каталог тарифов, что и UI.
 
 ```sh
-docker compose run --rm --no-deps ui reindex --db /data/burndiff.db --dry-run
+docker compose run --rm --no-deps ui materialize --db /data/burndiff.db
 ```
 
-Проверьте сводку `scanned`, `would change` и `without archived requests`.
-Ходы без архивированных запросов сохраняют классификацию. Если сводка
-соответствует архиву, примените изменения и повторите пробный запуск.
-
-```sh
-docker compose run --rm --no-deps ui reindex --db /data/burndiff.db
-docker compose run --rm --no-deps ui reindex --db /data/burndiff.db --dry-run
-```
-
-Ожидается `0 would change` после применения. Reindex сохраняет ходы и блобы,
-но может удалить пустые прогоны и сессии. При ошибке, повторных изменениях или
-несовпадении ожидаемых чисел удерживайте паузу записи и проверьте состояние БД.
+Команда заполняет старые `blocks.token_count` и строит сводки в той же БД.
+Она печатает количество обновлённых блоков и workflow. После прерывания
+можно повторить запуск. Пока новых записей нет, повторный запуск после успеха
+должен вернуть ноль для обоих счётчиков.
 
 ```sh
 docker compose up -d --no-build --pull never ui proxy
@@ -127,13 +119,19 @@ docker compose exec -T ui burndiff --version
 `http://192.168.3.127:18788`. Откройте сохранённый прогон и его трассу,
 проверьте Compare, состояние прокси и его подключение к прежнему upstream.
 Для этого шага достаточно чтения и проверок состояния без модельного вызова.
+После прогрева измерьте по 30 последовательных запросов к `/api/overview`
+и `/api/runs` через LAN, включая используемые фильтры по периоду, источнику
+и модели. Проверьте p95 ниже 200 мс и RSS процесса UI ниже
+300 MiB. Зафиксируйте результаты для обоих API и откройте
+`http://192.168.3.127:18788/#overview`.
+
 Если включили ingest, `POST /api/ingest` без авторизации должен вернуть
 `401`. При выключенном ingest ожидается `404`.
 
 ## 4. Возобновить запись
 
 После проверки верните трафик прокси. Если нужен удалённый ingest, установите
-на .228 wheel v0.3.0 и используйте тот же токен из защищённого окружения.
+на .228 wheel v0.3.2 и используйте тот же токен из защищённого окружения.
 Выберите нужные каталоги транскриптов и существующий файл состояния watcher.
 Сохранение файла состояния и URL позволяет продолжить с подтверждённых
 позиций. Первый запуск для нового назначения читает выбранные файлы заново.
@@ -147,7 +145,7 @@ burndiff watch --target http://192.168.3.127:18788 \
 не создаёт дублей. Затем запустите ту же команду без `--once` в существующем
 менеджере процессов от пользователя с доступом к транскриптам. Используйте
 один процесс на файл состояния. Запишите в релизный отчёт SHA, образ, путь
-снимка, результат reindex и результат проверок.
+снимка, результат materialize и результат проверок.
 
 ## Откат до возобновления записи
 
@@ -165,7 +163,7 @@ burndiff watch --target http://192.168.3.127:18788 \
 set -eu
 umask 077
 sha256sum -c "$backup.sha256"
-restore_dir=$(mktemp -d "$(dirname "$db")/rollback-v0.3.0.XXXXXX")
+restore_dir=$(mktemp -d "$(dirname "$db")/rollback-v0.3.2.XXXXXX")
 restored="$restore_dir/restored.db"
 python3 ./sqlite-snapshot.py "$backup" "$restored"
 chown --reference="$db" "$restored"

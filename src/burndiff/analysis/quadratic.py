@@ -14,7 +14,7 @@ from threading import Lock
 
 from burndiff.ir.classify import explicit_run_key, identity
 from burndiff.ir.models import Block
-from burndiff.ir.repo import Repository
+from burndiff.ir.repo import Repository, is_expanded_call
 from burndiff.ir.scrub import REDACTED, content_text
 from burndiff.ir.tokens import count_tokens
 
@@ -49,8 +49,14 @@ WORKFLOW_RUNS_SQL = """
            COALESCE(json_extract(r.meta_json, '$.label_priority'), 0) AS label_priority,
            COALESCE(json_extract(r.meta_json, '$.tags'), (
                SELECT json_extract(t.meta_json, '$.tags')
-               FROM sessions AS s JOIN turns AS t ON t.session_id = s.id
-               WHERE s.run_id = r.id ORDER BY s.id, t.turn_index LIMIT 1
+               FROM turns AS t WHERE t.session_id = (
+                   SELECT s.id FROM sessions AS s
+                   WHERE s.run_id = r.id AND EXISTS (
+                       SELECT 1 FROM turns AS recorded WHERE recorded.session_id = s.id
+                   )
+                   ORDER BY s.id LIMIT 1
+               )
+               ORDER BY t.turn_index LIMIT 1
            )) AS tags
     FROM runs AS r WHERE r.completed_at IS NOT NULL OR r.source = 'proxy'
 """
@@ -403,7 +409,7 @@ def _lifetimes(
             last_seen_turn=end,
             direct_tokens=max(0, n),
             # Only expanded exec calls supply an allocated call-token count.
-            from_exec=row["kind"] == "tool_call" and row["token_count"] is not None,
+            from_exec=is_expanded_call(row),
             content_hash=row["content_hash"],
         )
         key = block.tool_name, block.args_hash
@@ -416,9 +422,7 @@ def _lifetimes(
     return blocks
 
 
-def _attribute(
-    turns: list[dict], blocks: list[BlockBurn], catalog: PricingCatalog
-) -> None:
+def attribution_denominators(turns: list[dict], blocks: list[BlockBurn]) -> list[int]:
     indices = [turn["turn_index"] for turn in turns]
     positions = {index: i for i, index in enumerate(indices)}
     changes = [0] * (len(turns) + 1)
@@ -428,24 +432,38 @@ def _attribute(
         changes[start] += block.direct_tokens
         changes[stop] -= block.direct_tokens
 
-    rates, unknown = [], []
-    for turn, observed in zip(turns, accumulate(changes), strict=False):
-        cost = turn["cost_usd"]
-        unknown.append(cost is None)
-        input_tokens, output_tokens = turn["input_tokens"], turn["output_tokens"]
-        input_cost = 0.0
-        if cost is not None and input_tokens:
-            price = price_for(turn["model"], input_tokens, catalog)
-            if price is not None:
-                input_cost = max(0.0, cost - output_tokens * price.output / 1_000_000)
-            else:
-                input_cost = cost * input_tokens / (input_tokens + output_tokens)
-        # Blend the actual cache buckets, and bound attributed spend by billed input
-        # when reconstructed content estimates exceed the provider's input total.
-        denominator = max(input_tokens, observed)
-        rates.append(input_cost / denominator if denominator else 0)
+    return [
+        max(turn["input_tokens"], observed)
+        for turn, observed in zip(turns, accumulate(changes), strict=False)
+    ]
+
+
+def attribution_rate(turn: dict, cost: float | None, denominator: int, catalog) -> float:
+    input_tokens, output_tokens = turn["input_tokens"], turn["output_tokens"]
+    if cost is None or not input_tokens or not denominator:
+        return 0.0
+    price = price_for(turn["model"], input_tokens, catalog)
+    input_cost = (
+        max(0.0, cost - output_tokens * price.output / 1_000_000)
+        if price is not None
+        else cost * input_tokens / (input_tokens + output_tokens)
+    )
+    return input_cost / denominator
+
+
+def _attribute(
+    turns: list[dict], blocks: list[BlockBurn], catalog: PricingCatalog
+) -> None:
+    indices = [turn["turn_index"] for turn in turns]
+    positions = {index: i for i, index in enumerate(indices)}
+    rates = [
+        attribution_rate(turn, turn["cost_usd"], denominator, catalog)
+        for turn, denominator in zip(turns, attribution_denominators(turns, blocks), strict=True)
+    ]
     cumulative_rates = list(accumulate(rates, initial=0.0))
-    cumulative_unknown = list(accumulate(unknown, initial=0))
+    cumulative_unknown = list(
+        accumulate((turn["cost_usd"] is None for turn in turns), initial=0)
+    )
 
     for block in blocks:
         start = positions[block.first_seen_turn]
@@ -458,7 +476,7 @@ def _attribute(
         )
 
 
-_LIFETIME_CACHE_SIZE = 1024
+_LIFETIME_CACHE_SIZE = 64
 _lifetime_cache: OrderedDict[tuple, tuple[BlockBurn, ...]] = OrderedDict()
 _lifetime_flights: dict[tuple, Future[tuple[BlockBurn, ...]]] = {}
 _lifetime_lock = Lock()
@@ -555,13 +573,14 @@ def analyze_run(
     catalog: PricingCatalog | None = None,
     *,
     turn_ids: set[int] | None = None,
+    use_cache: bool = True,
 ) -> RunBurn:
     if conn.in_transaction:
-        return _analyze_run(conn, run, catalog, turn_ids)
+        return _analyze_run(conn, run, catalog, turn_ids, use_cache)
     # CLI callers also need one snapshot for the turn list, watermark and blocks.
     with conn:
         conn.execute("BEGIN")
-        return _analyze_run(conn, run, catalog, turn_ids)
+        return _analyze_run(conn, run, catalog, turn_ids, use_cache)
 
 
 def _analyze_run(
@@ -569,10 +588,11 @@ def _analyze_run(
     run: WorkflowRun,
     catalog: PricingCatalog | None,
     turn_ids: set[int] | None,
+    use_cache: bool,
 ) -> RunBurn:
     if catalog is None:
         catalog = load_pricing()
-    db_identity = _database_identity(conn)
+    db_identity = _database_identity(conn) if use_cache else ()
     placeholders = ", ".join("?" for _ in run.run_ids)
     rows = conn.execute(
         f"""
@@ -608,7 +628,11 @@ def _analyze_run(
             continue
         # A filtered-out compaction still ends the lifetime of earlier blocks.
         boundaries = [row["turn_index"] for row in session_rows if row["is_compaction"]]
-        blocks = _cached_lifetimes(repo, db_identity, turns, boundaries)
+        blocks = (
+            _cached_lifetimes(repo, db_identity, turns, boundaries)
+            if use_cache
+            else _lifetimes(repo, turns, boundaries)
+        )
         _attribute(turns, blocks, catalog)
         session = SessionBurn(session_id, bool(turns[0]["is_sidechain"]), turns, blocks)
         sessions.append(session)
