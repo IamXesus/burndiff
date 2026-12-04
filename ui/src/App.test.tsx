@@ -198,11 +198,20 @@ function makeDiff(
 }
 
 function mockApi(routes: Record<string, unknown>) {
+  const summaries = (routes["/api/runs"] ?? []) as RunSummary[];
+  const responses = {
+    "/api/meta": {
+      has_runs: summaries.length > 0,
+      sources: [...new Set(summaries.flatMap((run) => run.sources ?? [run.source]))].sort(),
+      models: [...new Set(summaries.flatMap((run) => run.models ?? []))].sort(),
+    },
+    ...routes,
+  } as Record<string, unknown>;
   const request = vi.fn(async (path: string) => {
-    if (!(path in routes)) {
+    if (!(path in responses)) {
       return Response.json({ detail: `Missing test route: ${path}` }, { status: 404 });
     }
-    return Response.json(routes[path]);
+    return Response.json(responses[path]);
   });
   vi.stubGlobal("fetch", request);
   return request;
@@ -218,7 +227,7 @@ afterEach(() => {
 });
 
 test("shows local capture instructions for an empty database", async () => {
-  mockApi({ "/api/runs": [] });
+  const api = mockApi({ "/api/meta": { has_runs: false, sources: [], models: [] } });
   render(<App />);
   expect(
     (await screen.findByRole("heading", { name: "No runs yet" })).textContent,
@@ -226,6 +235,23 @@ test("shows local capture instructions for an empty database", async () => {
   for (const command of ["demo", "import", "proxy"]) {
     expect(screen.getByText(`burndiff ${command}`).tagName).toBe("CODE");
   }
+  expect(api.mock.calls.map(([url]) => url)).not.toContain("/api/runs");
+});
+
+test("loads overview metadata and defers the run list until compare opens", async () => {
+  const run = listed();
+  const api = mockApi({
+    "/api/meta": { has_runs: true, sources: ["demo"], models: ["gpt-5.2"] },
+    [`/api/overview?${FILTERS}`]: toOverview(run),
+    "/api/runs": [run],
+  });
+  render(<App />);
+  await waitFor(() => expect(api.mock.calls.map(([url]) => url)).toContain(`/api/overview?${FILTERS}`));
+  expect(api.mock.calls.map(([url]) => url)).toContain("/api/meta");
+  expect(api.mock.calls.map(([url]) => url)).not.toContain("/api/runs");
+
+  await userEvent.click(screen.getByRole("link", { name: "Compare" }));
+  await waitFor(() => expect(api.mock.calls.map(([url]) => url)).toContain("/api/runs"));
 });
 
 test("toggles Dark/Light theme and EN/RU language and persists to localStorage", async () => {

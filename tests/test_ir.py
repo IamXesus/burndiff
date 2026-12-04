@@ -20,7 +20,11 @@ def test_sqlite_schema_journaling_and_constraints(tmp_path):
             for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
-        } == {"runs", "sessions", "turns", "blocks", "blobs"}
+        } == {
+            "runs", "sessions", "turns", "blocks", "blobs",
+            "workflow_summaries", "workflow_rollups", "workflow_run_members",
+            "dirty_runs", "read_model_meta", "workflow_filtered_waste",
+        }
 
         repo = Repository(conn)
         run_id = repo.upsert_run("demo", "demo-key", "example.jsonl")["id"]

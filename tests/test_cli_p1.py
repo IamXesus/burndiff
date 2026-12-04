@@ -80,7 +80,7 @@ def test_cli_bad_input_does_not_log_transcript_content(tmp_path):
 def test_cli_version_comes_from_package(flag):
     result = runner.invoke(app, [flag])
     assert result.exit_code == 0
-    assert result.stdout.strip() == __version__ == version("burndiff") == "0.3.1"
+    assert result.stdout.strip() == __version__ == version("burndiff") == "0.3.2"
 
 
 @pytest.mark.parametrize("flag", ["--flow", "--ver", "--stage", "--run"])
@@ -126,6 +126,7 @@ def _report_db(tmp_path, paths):
 
 def test_report_global_top_and_all(tmp_path, monkeypatch):
     monkeypatch.setattr("burndiff.analysis.quadratic.count_tokens", len)
+    monkeypatch.setattr("burndiff.ir.repo.count_tokens", len)
     paths = [f"/data/tasks/app/src/file-{i:02d}.py" for i in range(18)]
     db = _report_db(tmp_path, paths)
 

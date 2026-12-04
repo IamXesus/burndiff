@@ -245,6 +245,7 @@ def _store(
         blob_id = row["req_blob_id"]
         return json_object(repo.read_blob(blob_id)) if blob_id is not None else None
 
+    blocks = repo._prepare_blocks(turn)
     with repo.conn:
         # Keep predecessor selection and the adjacent turn insertion serialized.
         repo.conn.execute("BEGIN IMMEDIATE")
@@ -253,7 +254,7 @@ def _store(
         )
         if request is not None:
             turn.req_blob_id = repo.store_blob(request)
-        repo.write_turns(run_id, [turn])
+        repo._write_prepared_turns(run_id, [(turn, blocks)])
 
 
 def ingest(

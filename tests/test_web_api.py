@@ -655,6 +655,7 @@ async def test_legacy_null_costs_and_zero_live_repricing_across_reports(
     pricing = tmp_path / "pricing.toml"
     monkeypatch.setenv("BURNDIFF_PRICING_PATH", str(pricing))
     monkeypatch.setattr("burndiff.analysis.quadratic.count_tokens", len)
+    monkeypatch.setattr("burndiff.ir.repo.count_tokens", len)
     with closing(connect(db)) as conn:
         repo = Repository(conn)
         for label, model, usage, lost, blocks in (

@@ -1,7 +1,10 @@
 """Serve the local API and the bundled frontend."""
 
+import asyncio
+import logging
+import sqlite3
 import webbrowser
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, suppress
 from pathlib import Path
 from threading import Thread
 
@@ -10,20 +13,50 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from burndiff.analysis.pricing import load_pricing
+from burndiff.analysis.read_model import refresh_read_model
 from burndiff.ir.db import connect
 
 from .api import router
 
 STATIC = Path(__file__).with_name("static")
+_LOG = logging.getLogger(__name__)
 
 
 def create_app(db: Path, *, ingest_token: str | None = None) -> FastAPI:
+    refresh = asyncio.Event()
+
+    def refresh_once() -> None:
+        refresh_read_model(db, load_pricing())
+
+    async def refresh_loop() -> None:
+        while True:
+            await refresh.wait()
+            refresh.clear()
+            try:
+                await asyncio.to_thread(refresh_once)
+            except sqlite3.Error:
+                _LOG.exception("Could not refresh the dashboard read model")
+
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(app: FastAPI):
         # Initialize an empty database before serving read snapshots.
-        with closing(connect(db)):
-            pass
-        yield
+        try:
+            with closing(connect(db)):
+                pass
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode & 255 != sqlite3.SQLITE_READONLY:
+                raise
+        loop = asyncio.get_running_loop()
+        app.state.schedule_refresh = lambda: loop.call_soon_threadsafe(refresh.set)
+        refresh.set()
+        worker = asyncio.create_task(refresh_loop())
+        try:
+            yield
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
 
     app = FastAPI(title="burndiff", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.db = db
@@ -31,7 +64,7 @@ def create_app(db: Path, *, ingest_token: str | None = None) -> FastAPI:
     if ingest_token:
         from .ingest import ingest_router
 
-        app.include_router(ingest_router(db, ingest_token))
+        app.include_router(ingest_router(db, ingest_token, refresh.set))
 
     index = STATIC / "index.html"
     if (STATIC / "assets").is_dir():

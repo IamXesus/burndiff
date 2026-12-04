@@ -61,23 +61,116 @@ class Budget:
         self.metrics.add_turn(turn)
         self.bust_budget_tokens += bust_budget_tokens(turn)
 
+    def merge(self, other: "Budget") -> None:
+        target, source = self.metrics, other.metrics
+        target.add_cost(source.cost_usd, turns=source.turns - source.unpriced_turns)
+        target.add_cost(None, turns=source.unpriced_turns)
+        target.input_tokens += source.input_tokens
+        target.output_tokens += source.output_tokens
+        target.cached_tokens += source.cached_tokens
+        target.cache_write_tokens += source.cache_write_tokens
+        target.cache_busts_count += source.cache_busts_count
+        target.cache_bust_wasted_tokens += source.cache_bust_wasted_tokens
+        if target.cache_bust_cost_usd is not None and source.cache_bust_cost_usd is not None:
+            target.cache_bust_cost_usd += source.cache_bust_cost_usd
+        else:
+            target.cache_bust_cost_usd = None
+        self.bust_budget_tokens += other.bust_budget_tokens
+
+    def encode(self) -> list:
+        m = self.metrics
+        return [
+            m.turns, m.cost_usd, m.unpriced_turns, m.input_tokens, m.output_tokens,
+            m.cached_tokens, m.cache_write_tokens, m.cache_busts_count,
+            m.cache_bust_wasted_tokens, m.cache_bust_cost_usd, self.bust_budget_tokens,
+        ]
+
+    @classmethod
+    def decode(cls, value: list) -> "Budget":
+        turns, cost, unknown, inp, out, cached, write, busts, lost, bust_cost, budget = value
+        return cls(
+            Metrics(
+                turns=turns, cost_usd=cost, unpriced_turns=unknown,
+                cost_partial=0 < unknown < turns, input_tokens=inp, output_tokens=out,
+                cached_tokens=cached, cache_write_tokens=write, cache_busts_count=busts,
+                cache_bust_wasted_tokens=lost, cache_bust_cost_usd=bust_cost,
+            ),
+            budget,
+        )
+
     def payload(self) -> dict:
+        m = self.metrics
         return {
-            **{
-                key: value
-                for key, value in asdict(self.metrics).items()
-                if key
-                not in (
-                    "quadratic_tool_tokens",
-                    "quadratic_tool_waste_tokens",
-                    "re_reads",
-                )
-            },
+            "turns": m.turns,
+            "cost_usd": m.cost_usd,
+            "unpriced_turns": m.unpriced_turns,
+            "cost_partial": m.cost_partial,
+            "input_tokens": m.input_tokens,
+            "output_tokens": m.output_tokens,
+            "total_tokens": m.input_tokens + m.output_tokens,
+            "cached_tokens": m.cached_tokens,
+            "cache_write_tokens": m.cache_write_tokens,
+            "uncached_tokens": m.input_tokens - m.cached_tokens - m.cache_write_tokens,
+            "cache_hit_percent": 100 * m.cached_tokens / m.input_tokens if m.input_tokens else 0,
+            "cache_busts_count": m.cache_busts_count,
+            "cache_bust_wasted_tokens": m.cache_bust_wasted_tokens,
+            "cache_bust_cost_usd": m.cache_bust_cost_usd,
             "bust_budget_tokens": self.bust_budget_tokens,
             "uncached_non_bust_tokens": self.metrics.input_tokens
             - self.metrics.cached_tokens
             - self.bust_budget_tokens,
         }
+
+
+_SLICE_SQL = f"""
+        WITH visible AS MATERIALIZED ({WORKFLOW_RUNS_SQL})
+        SELECT r.id AS member_id, r.label, r.source_key, r.created_at,
+               r.kandev_task_id, r.run_kind, r.label_priority, r.tags,
+               t.id, t.session_id, t.turn_index, t.timestamp, t.provider, t.model,
+               t.input_tokens, t.cached_read_tokens, t.cache_write_tokens, t.output_tokens,
+               t.usage_source, t.cost_usd, t.cache_bust_confirmed,
+               t.cache_bust_wasted_tokens, t.cache_bust_cost_usd, t.req_blob_id,
+               {TURN_CONTEXT_SQL}, {TURN_IDENTITY_SQL}
+        FROM visible AS r LEFT JOIN sessions AS s ON s.run_id = r.id
+        LEFT JOIN turns AS t ON t.session_id = s.id
+
+"""
+
+
+def workflow_turns(conn: sqlite3.Connection, run: WorkflowRun) -> list:
+    placeholders = ", ".join("?" for _ in run.run_ids)
+    return list(conn.execute(
+        f"""
+        SELECT t.id, t.session_id, t.turn_index, t.timestamp, t.provider, t.model,
+               t.input_tokens, t.cached_read_tokens, t.cache_write_tokens, t.output_tokens,
+               t.usage_source, t.cost_usd, t.cache_bust_confirmed,
+               t.cache_bust_wasted_tokens, t.cache_bust_cost_usd, t.req_blob_id,
+               {TURN_CONTEXT_SQL}, {TURN_IDENTITY_SQL}
+        FROM sessions AS s JOIN turns AS t ON t.session_id = s.id
+        JOIN runs AS r ON r.id = s.run_id
+        WHERE s.run_id IN ({placeholders})
+        ORDER BY s.id, t.turn_index
+        """,
+        (DEFAULT_STAGE, *run.run_ids),
+    ))
+
+
+def canonical_turns(rows) -> list[tuple[sqlite3.Row, bool]]:
+    pairs = run_turn_pairs(rows)
+    copies = set(pairs.values())
+    return [
+        (row, row["id"] in copies)
+        for row in sorted(rows, key=lambda row: (row["session_id"], row["turn_index"]))
+        if row["id"] not in pairs
+    ]
+
+
+def period_cutoff(period: Period) -> datetime | None:
+    return (
+        datetime.now(UTC) - timedelta(hours={"24h": 24, "7d": 168, "30d": 720}[period])
+        if period != "all"
+        else None
+    )
 
 
 def read_slice(
@@ -90,19 +183,7 @@ def read_slice(
     q: str = "",
 ) -> tuple[list[RunSlice], dict[str, list[str]]]:
     rows = conn.execute(
-        f"""
-        WITH visible AS MATERIALIZED ({WORKFLOW_RUNS_SQL})
-        SELECT r.id AS member_id, r.label, r.source_key, r.created_at,
-               r.kandev_task_id, r.run_kind, r.label_priority, r.tags,
-               t.id, t.session_id, t.turn_index, t.timestamp, t.provider, t.model,
-               t.input_tokens, t.cached_read_tokens, t.cache_write_tokens, t.output_tokens,
-               t.usage_source, t.cost_usd, t.cache_bust_confirmed,
-               t.cache_bust_wasted_tokens, t.cache_bust_cost_usd, t.req_blob_id,
-               {TURN_CONTEXT_SQL}, {TURN_IDENTITY_SQL}
-        FROM visible AS r LEFT JOIN sessions AS s ON s.run_id = r.id
-        LEFT JOIN turns AS t ON t.session_id = s.id
-        ORDER BY r.id, s.id, t.turn_index
-        """,
+        f"{_SLICE_SQL} ORDER BY r.id, s.id, t.turn_index",
         (DEFAULT_STAGE,),
     )
     members, by_member = {}, defaultdict(list)
@@ -112,21 +193,12 @@ def read_slice(
             members[key] = dict(row, id=key)
         if row["id"] is not None:
             by_member[key].append(row)
-    cutoff = (
-        datetime.now(UTC) - timedelta(hours={"24h": 24, "7d": 168, "30d": 720}[period])
-        if period != "all"
-        else None
-    )
+    cutoff = period_cutoff(period)
     slices = []
     sources, models = set(), set()
     for run in group_workflow_runs(members.values()):
         rows = [row for key in run.run_ids for row in by_member[key]]
-        pairs = run_turn_pairs(rows)
-        copies = set(pairs.values())
-        canonical = sorted(
-            (row for row in rows if row["id"] not in pairs),
-            key=lambda row: (row["session_id"], row["turn_index"]),
-        )
+        canonical = canonical_turns(rows)
         if hide_noise and (run.run_kind == "background" or len(canonical) == 1):
             continue
         if (
@@ -140,18 +212,18 @@ def read_slice(
                     run.flow or "",
                     run.version or "",
                     *run.sources,
-                    *(row["model"] or "" for row in canonical),
+                    *(row["model"] or "" for row, _ in canonical),
                 ]
             ).casefold()
         ):
             continue
         selected = []
-        for row in canonical:
+        for row, paired in canonical:
             date = timestamp(row["timestamp"])
             if cutoff and (date is None or date < cutoff):
                 continue
             row_sources = (
-                (row["source"], "codex") if row["id"] in copies else (row["source"],)
+                (row["source"], "codex") if paired else (row["source"],)
             )
             if model is None or row["model"] == model:
                 sources.update(row_sources)
@@ -213,6 +285,16 @@ def overview_budget(slices: list[RunSlice], period: Period) -> tuple[dict, list[
                     microsecond=0,
                 )
                 buckets[bucket].add(turn)
+    return {
+        **total.payload(),
+        "runs": sum(bool(entry.turns) for entry in slices),
+        "sessions_count": sum(
+            len({row["session_id"] for row in entry.turns}) for entry in slices
+        ),
+    }, budget_timeseries(buckets, period)
+
+
+def budget_timeseries(buckets: dict[datetime, Budget], period: Period) -> list[dict]:
     step = timedelta(hours=1) if period == "24h" else timedelta(days=1)
     series = []
     previous = None
@@ -225,10 +307,4 @@ def overview_budget(slices: list[RunSlice], period: Period) -> tuple[dict, list[
                 series.append({"timestamp": empty.isoformat(), **Budget().payload()})
         series.append({"timestamp": date.isoformat(), **budget.payload()})
         previous = date
-    return {
-        **total.payload(),
-        "runs": sum(bool(entry.turns) for entry in slices),
-        "sessions_count": sum(
-            len({row["session_id"] for row in entry.turns}) for entry in slices
-        ),
-    }, series
+    return series

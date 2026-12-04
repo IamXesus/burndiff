@@ -284,6 +284,21 @@ def reindex(
 
 
 @app.command()
+def materialize(ctx: typer.Context, db: DatabaseOption = None) -> None:
+    """Backfill historical token counts and refresh the dashboard read model."""
+    from .analysis.pricing import load_pricing
+    from .analysis.read_model import backfill_block_tokens, sync_read_model
+
+    try:
+        with closing(connect(db or ctx.obj, must_exist=True)) as conn:
+            blocks = backfill_block_tokens(conn)
+            runs = sync_read_model(conn, load_pricing(), use_cache=False)
+    except (OSError, sqlite3.Error):
+        _fail("Could not materialize the SQLite database.")
+    console.print(f"Backfilled {blocks} blocks. Materialized {runs} workflows.")
+
+
+@app.command()
 def runs(ctx: typer.Context, db: DatabaseOption = None) -> None:
     """List captured runs and their token totals."""
     try:

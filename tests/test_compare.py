@@ -122,6 +122,7 @@ def test_version_groups_use_median_p90_and_disambiguate_flow():
 
 def test_stage_shards_merge_and_flamegraph_deltas_align_by_path(monkeypatch):
     monkeypatch.setattr("burndiff.analysis.quadratic.count_tokens", len)
+    monkeypatch.setattr("burndiff.ir.repo.count_tokens", len)
     request = {
         "messages": [
             {

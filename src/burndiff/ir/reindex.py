@@ -266,13 +266,7 @@ def reindex(db: Path, *, dry_run: bool = False) -> ReindexSummary:
                     summary.changed = _changed(reader)
                     return summary
 
-            with closing(
-                sqlite3.connect(
-                    Path(db).expanduser().resolve().as_uri() + "?mode=rw", uri=True
-                )
-            ) as writer:
-                writer.execute("PRAGMA busy_timeout = 5000")
-                writer.execute("PRAGMA foreign_keys = ON")
+            with closing(connect(db, must_exist=True)) as writer:
                 writer.execute("ATTACH DATABASE ? AS planned", (str(path),))
                 writer.execute(
                     """

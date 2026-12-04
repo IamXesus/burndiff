@@ -341,17 +341,17 @@ async def test_ingest_failure_cannot_change_client_stream(
             200, headers={"content-type": "text/event-stream"}, stream=Stream([body])
         )
 
-    def fail(self, run_id, turns):
+    def fail(self, run_id, rows):
         self.conn.execute("SELECT * FROM nonexistent_storage")
 
-    monkeypatch.setattr(Repository, "write_turns", fail)
+    monkeypatch.setattr(Repository, "_write_prepared_turns", fail)
     async with _proxy(db, upstream) as client:
         response = await client.post(CHAT, json={"model": "gpt-4.1"})
     assert response.status_code == 200
     assert response.content == body
     assert "Could not save proxy trace" in caplog.text
     with closing(connect(db)) as conn:
-        for table in ("runs", "sessions", "turns", "blocks", "blobs"):
+        for table in ("runs", "sessions", "turns", "blocks", "blobs", "dirty_runs"):
             assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
 
 

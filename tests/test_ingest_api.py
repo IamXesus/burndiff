@@ -121,6 +121,12 @@ async def test_ingest_auth_stream_limit_and_scrubbing(tmp_path, caplog):
             "max_turn_index": 0,
             "last_turn_blocks": 1,
         }
+        dashboard = await client.get("/api/overview?hide_noise=false")
+        assert dashboard.status_code == 200
+        assert dashboard.json()["totals"]["input_tokens"] == 9
+        assert dashboard.json()["facets"] == {
+            "sources": ["codex"], "models": ["gpt-5.3-codex"],
+        }
     with closing(connect(db, read_only=True)) as conn:
         assert secret not in "\n".join(conn.iterdump())
         [row] = conn.execute("SELECT blob_id, token_count, target_path FROM blocks")

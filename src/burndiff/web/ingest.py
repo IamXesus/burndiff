@@ -3,6 +3,7 @@
 import asyncio
 import hmac
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from burndiff.ir.repo import Repository
 from burndiff.ir.watch_batch import MAX_INGEST_BYTES, WatchAck, WatchBatch
 
 
-def ingest_router(db: Path, token: str) -> APIRouter:
+def ingest_router(db: Path, token: str, refresh: Callable[[], None]) -> APIRouter:
     router = APIRouter()
     lock = asyncio.Lock()
     expected = token.encode("utf-8")
@@ -47,10 +48,12 @@ def ingest_router(db: Path, token: str) -> APIRouter:
 
         try:
             async with lock:
-                return await run_in_threadpool(commit, body)
+                ack = await run_in_threadpool(commit, body)
         except (ValidationError, RecursionError, UnicodeError):
             raise HTTPException(422, "Invalid ingest batch") from None
         except sqlite3.Error:
             raise HTTPException(503, "Ingest database unavailable") from None
+        refresh()
+        return ack
 
     return router
