@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import closing
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -79,7 +80,7 @@ def test_cli_bad_input_does_not_log_transcript_content(tmp_path):
 def test_cli_version_comes_from_package(flag):
     result = runner.invoke(app, [flag])
     assert result.exit_code == 0
-    assert result.stdout.strip() == __version__
+    assert result.stdout.strip() == __version__ == version("burndiff") == "0.2.0"
 
 
 @pytest.mark.parametrize("flag", ["--flow", "--ver", "--stage", "--run"])
