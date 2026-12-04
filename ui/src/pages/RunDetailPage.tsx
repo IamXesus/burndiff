@@ -129,7 +129,7 @@ function RunTrace({ trace, lang }: { trace: Trace; lang: Lang }) {
             {view === "flamegraph" && <div className="trace-analysis">
               <Icicle root={trace.flamegraph} lang={lang} />
               <Flamegraph stages={extractFlameStages(trace.flamegraph)} scaleTotal={trace.flamegraph.quadratic_tokens}
-                runTotal={trace.flamegraph.quadratic_tokens} lang={lang} tooltip={tooltip.handlers} />
+                runTotal={trace.flamegraph.quadratic_tokens} lang={lang} tooltip={tooltip.handlers} showNote={false} />
               <VizTooltip data={tooltip.tooltip} />
             </div>}
             {view === "findings" && <div className="trace-analysis">
