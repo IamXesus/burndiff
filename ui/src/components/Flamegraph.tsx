@@ -1,3 +1,4 @@
+import type { FlameNode } from "../api";
 import {
   type FlameStageItem,
   LEGEND_CATEGORIES,
@@ -185,4 +186,22 @@ export function Flamegraph({
       ) : null}
     </div>
   );
+}
+
+function IcicleBranch({ node, depth, lang }: { node: FlameNode; depth: number; lang: Lang }) {
+  const children = Object.values(node.children).filter((child) => child.quadratic_tokens > 0);
+  const label = depth === 1 ? stageLabel(node.name, lang) : depth === 2 ? categoryLabel(node.name, lang) : node.name;
+  return (
+    <div className={`icicle-branch icicle-level-${depth}`} style={{ flexGrow: node.quadratic_tokens || 1 }}>
+      <div className="icicle-cell" title={`${label} · ${fmtTok(node.quadratic_tokens)}`}>{label}</div>
+      {!!children.length && <div className="icicle-band">
+        {children.map((child) => <IcicleBranch key={child.name} node={child} depth={depth + 1} lang={lang} />)}
+      </div>}
+    </div>
+  );
+}
+
+export function Icicle({ root, lang }: { root: FlameNode; lang: Lang }) {
+  if (!root.quadratic_tokens) return <p className="empty-note">{COPY[lang].noFlameData}</p>;
+  return <div className="icicle"><IcicleBranch node={root} depth={0} lang={lang} /></div>;
 }

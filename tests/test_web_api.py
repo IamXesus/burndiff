@@ -404,6 +404,15 @@ async def test_run_cost_and_waste_keep_the_priced_share_of_mixed_turns(
         result = await client.get(f"/api/runs/{run_id}")
         assert result.status_code == 200
         detail = result.json()
+        [listed] = (await client.get("/api/runs")).json()
+        overview = (await client.get("/api/overview")).json()
+    assert (
+        listed["cost_usd"]
+        == overview["totals"]["cost_usd"]
+        == detail["metrics"]["cost_usd"]
+    )
+    assert listed["cost_partial"] is overview["totals"]["cost_partial"] is True
+    assert overview["waste_summary"] == detail["waste_summary"]
     for metrics in (detail["metrics"], detail["stages"]["default"]):
         assert metrics["turns"] == 61
         assert metrics["cost_usd"] == pytest.approx(60 * 0.0049)
@@ -479,6 +488,33 @@ async def test_legacy_null_costs_and_zero_live_repricing_across_reports(
             await client.get(f"/api/sessions/{turn['session_id']}/timeline")
         ).json()["turns"]
         drawer = (await client.get(f"/api/turns/{turn['id']}/cache-diff")).json()
+        [listed] = (
+            await client.get("/api/runs", params={"model": turn["model"]})
+        ).json()
+        dashboard = (
+            await client.get(
+                "/api/overview",
+                params={
+                    "model": turn["model"],
+                    "hide_noise": False,
+                },
+            )
+        ).json()
+        comparison_costs = (
+            await client.get("/api/compare", params={"a": run_id, "b": run_id})
+        ).json()
+        assert (
+            listed["cost_usd"]
+            == dashboard["totals"]["cost_usd"]
+            == comparison_costs["a"]["cost_usd"]
+            == cost
+        )
+        assert (
+            listed["cache_bust_cost_usd"]
+            == dashboard["totals"]["cache_bust_cost_usd"]
+            == bust
+        )
+        assert dashboard["waste_summary"] == detail["waste_summary"]
         assert turn == session_turn
         assert turn["latency_ms"] == drawer["latency_ms"] == 42
         for surface in (detail["metrics"], turn, drawer):
@@ -577,3 +613,300 @@ async def test_legacy_null_costs_and_zero_live_repricing_across_reports(
             tuple(row)
             for row in conn.execute("SELECT cost_usd, cache_bust_cost_usd FROM turns")
         ] == [(None, None), (None, None)]
+
+
+@pytest.mark.asyncio
+async def test_overview_waste_deduplicates_intersecting_findings_on_selected_turns(
+    tmp_path, monkeypatch
+):
+    from burndiff.analysis.quadratic import analyze_run, workflow_runs
+    from burndiff.web.api import _findings
+
+    db = tmp_path / "findings.db"
+    monkeypatch.setenv("BURNDIFF_PRICING_PATH", str(tmp_path / "absent"))
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run_id = repo.upsert_run("codex", "one", "Harness")["id"]
+        repo.write_turns(
+            run_id,
+            [
+                Turn(
+                    Session(),
+                    0,
+                    "openai",
+                    model="gpt-5.2",
+                    usage=Usage(2500, 10),
+                    blocks=[
+                        Block(
+                            "file_read",
+                            "first",
+                            target_path="fixtures/data.txt",
+                            token_count=2000,
+                        ),
+                        Block(
+                            "file_read",
+                            "second",
+                            target_path="fixtures/data.txt",
+                            token_count=2000,
+                        ),
+                    ],
+                ),
+                Turn(
+                    Session(),
+                    1,
+                    "openai",
+                    model="gpt-4.1",
+                    usage=Usage(2500, 10),
+                    is_compaction=True,
+                    blocks=[
+                        Block(
+                            "msg", "same usage as file read", "user", token_count=2000
+                        )
+                    ],
+                ),
+                Turn(Session(), 2, "openai", model="gpt-5.2", usage=Usage(2500, 10)),
+            ],
+        )
+        repo.complete_run(run_id, 0)
+        [run] = workflow_runs(conn)
+        findings, _, exact = _findings(analyze_run(conn, run))
+        file_ids = {
+            row["id"]
+            for row in conn.execute("SELECT id FROM turns WHERE model = 'gpt-5.2'")
+        }
+        _, _, selected = _findings(analyze_run(conn, run, turn_ids=file_ids))
+
+    assert len(findings["tool_output_explosion"]) == 2
+    assert findings["file_reread"][0]["saved_tokens"] == 2000
+    assert exact["tokens"] == 3500  # 1500 for the first read and 2000 for the second
+    async with web_client(db) as client:
+        overview = (await client.get("/api/overview")).json()
+        assert overview["waste_summary"] == exact
+        assert overview["totals"]["total_tokens"] == 7530
+        filtered = (
+            await client.get("/api/overview", params={"model": "gpt-5.2"})
+        ).json()
+        assert filtered["totals"]["total_tokens"] == 5020
+        assert filtered["waste_summary"] == selected == exact
+        messages = (
+            await client.get("/api/overview", params={"model": "gpt-4.1"})
+        ).json()
+        assert messages["totals"]["total_tokens"] == 2510
+        assert messages["waste_summary"] == {
+            "tokens": 0,
+            "cost_usd": 0,
+            "unpriced_turns": 0,
+            "cost_partial": False,
+        }
+
+
+@pytest.mark.asyncio
+async def test_dashboard_and_trace_count_confirmed_pairs_once_and_keep_legacy_context(
+    tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    db = tmp_path / "trace.db"
+    pricing = tmp_path / "pricing.json"
+    monkeypatch.setenv("BURNDIFF_PRICING_PATH", str(pricing))
+    metadata = {"kandev_task_id": "task-fixture"}
+    now = datetime.now(UTC)
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        proxy = repo.upsert_run(
+            "proxy", "kandev:task-fixture", "Cache audit", meta=metadata
+        )["id"]
+        codex = repo.upsert_run("codex", "transcript", "Transcript", meta=metadata)[
+            "id"
+        ]
+        for index, key in enumerate(("resp_1", "ctx_1")):
+            repo.write_turns(
+                proxy,
+                [
+                    Turn(
+                        Session(),
+                        index,
+                        "openai_responses",
+                        source_turn_id=key,
+                        model="gpt-5.2",
+                        timestamp=(
+                            now - timedelta(minutes=100 - index * 60)
+                        ).isoformat(),
+                        req_blob_id=repo.store_blob(
+                            {"input": [{"role": "user", "content": "Inspect data"}]}
+                        ),
+                        meta={"latency_ms": 400, "tags": {"stage": "dev"}},
+                        usage=Usage(2500, 10, 2000),
+                        cache_bust_confirmed=index == 0,
+                        cache_bust_wasted_tokens=500 if index == 0 else None,
+                        cache_bust_jsonpath="tools[0]" if index == 0 else None,
+                        cache_bust_diff="--- previous\n+++ current\n-old\n+new"
+                        if index == 0
+                        else None,
+                    ),
+                ],
+            )
+        repo.write_turns(
+            codex,
+            [
+                Turn(
+                    Session(),
+                    0,
+                    "openai",
+                    source_turn_id="resp_1",
+                    model="gpt-5.2",
+                    timestamp=now.isoformat(),
+                    usage=Usage(2501, 10),
+                    meta={"provider_response_id": "resp_1", "turn_id": "ctx_1"},
+                    blocks=[
+                        Block(
+                            "tool_call",
+                            {"api_key": "test-secret", "query": "ф" * 17000},
+                            tool_name="kandev:list_tasks",
+                            is_error=True,
+                        )
+                    ],
+                ),
+                Turn(
+                    Session(),
+                    1,
+                    "openai",
+                    source_turn_id="ctx_1",
+                    model="unpriced-fixture",
+                    timestamp=(now - timedelta(days=8)).isoformat(),
+                    usage=Usage(2500, 10),
+                    meta={"turn_id": "ctx_1", "tags": {"stage": "review"}},
+                    blocks=[
+                        Block(
+                            "file_read",
+                            "legacy output",
+                            target_path="src/main.py",
+                            token_count=42,
+                        )
+                    ],
+                    is_compaction=True,
+                ),
+                Turn(
+                    Session(),
+                    2,
+                    "openai",
+                    source_turn_id="resp_2",
+                    model="gpt-5.2",
+                    timestamp=now.isoformat(),
+                    usage=Usage(2500, 10),
+                    blocks=[Block("thinking", "unmatched reasoning", token_count=15)],
+                ),
+            ],
+        )
+        repo.complete_run(codex, 0)
+
+    async with web_client(db) as client:
+        for prices in (
+            {"input": 1, "cached_read": 0.1, "output": 1},
+            {"input": 0, "cached_read": 0, "output": 0},
+        ):
+            pricing.write_text(json.dumps({"models": {"gpt-5.2": prices}}))
+            [entry] = (
+                await client.get(
+                    "/api/runs", params={"q": "TASK-FIXTURE", "hide_noise": True}
+                )
+            ).json()
+            overview = (await client.get("/api/overview")).json()
+            detail = (await client.get(f"/api/runs/{codex}")).json()
+            compare = (
+                await client.get("/api/compare", params={"a": codex, "b": proxy})
+            ).json()
+            trace = (await client.get(f"/api/runs/{proxy}/trace")).json()["root"]
+            for surface in (
+                entry,
+                overview["totals"],
+                detail["metrics"],
+                compare["a"],
+                compare["b"],
+            ):
+                assert surface["total_tokens"] == 4 * 2510
+                assert surface["turns"] == 4
+                assert surface["unpriced_turns"] == 1
+                assert surface["cost_partial"] is True
+                assert surface["cost_usd"] == pytest.approx(
+                    (
+                        3500 * prices["input"]
+                        + 4000 * prices["cached_read"]
+                        + 30 * prices["output"]
+                    )
+                    / 1e6
+                )
+            assert trace["total_tokens"] == entry["total_tokens"]
+            assert trace["cost_usd"] == entry["cost_usd"]
+            assert entry["sources"] == ["codex", "proxy"]
+            assert entry["sessions_count"] == 2
+            assert entry["kandev_task_id"] == "task-fixture"
+
+        timeline = (await client.get(f"/api/runs/{proxy}/timeline")).json()["turns"]
+        turns = [
+            turn
+            for stage in trace["children"]
+            for session in stage["children"]
+            for turn in session["children"]
+        ]
+        assert {turn["turn_id"] for turn in turns} == {turn["id"] for turn in timeline}
+        matched = next(turn for turn in turns if turn["cache_bust"])
+        legacy = next(turn for turn in turns if turn["is_compaction"])
+        assert matched["duration_ms"] == 400
+        assert matched["context_id"] == legacy["context_id"] == "ctx_1"
+        assert matched["is_error"]
+        assert any(node["kind"] == "mcp" for node in matched["children"])
+        assert any(node["kind"] == "file_read" for node in legacy["children"])
+        assert any(
+            node["kind"] == "thinking" for turn in turns for node in turn["children"]
+        )
+
+        turn_detail = (
+            await client.get(f"/api/turns/{matched['turn_id']}/detail")
+        ).json()
+        [mcp] = [block for block in turn_detail["blocks"] if block["kind"] == "mcp"]
+        assert mcp["truncated"] and len(mcp["preview"].encode()) <= 16_384
+        assert "[REDACTED]" in mcp["preview"] and "test-secret" not in mcp["preview"]
+        assert turn_detail["cache_diff"] == {
+            "json_path": "$.tools[0]",
+            "unified_diff": "--- previous\n+++ current\n-old\n+new",
+        }
+
+        filtered = (
+            await client.get(
+                "/api/overview", params={"source": "codex", "period": "24h"}
+            )
+        ).json()
+        assert (
+            filtered["totals"]["turns"] == 2
+        )  # Canonical matched proxy + new Codex response
+        assert filtered["totals"]["unpriced_turns"] == 0
+        assert all(
+            point["timestamp"][14:19] == "00:00" for point in filtered["timeseries"]
+        )
+        assert (await client.get("/api/runs", params={"q": "no match"})).json() == []
+        assert (await client.get("/api/turns/9999/detail")).status_code == 404
+
+
+def test_runs_uses_one_read_without_block_or_blob_access(tmp_path):
+    import sqlite3
+
+    from burndiff.web.api import runs
+
+    with closing(connect(tmp_path / "light.sqlite")) as conn:
+        repo = Repository(conn)
+        ids = seed_demo(repo)
+        statements = []
+
+        def authorize(action, table, column, database, trigger):
+            if action == sqlite3.SQLITE_READ and table in {"blocks", "blobs"}:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(authorize)
+        conn.set_trace_callback(statements.append)
+        rows = runs(conn)
+
+    assert {row["id"] for row in rows} == set(ids.values())
+    assert len(statements) == 1
+    assert {row["turns"] for row in rows} == {16}
