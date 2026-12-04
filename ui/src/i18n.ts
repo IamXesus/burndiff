@@ -502,7 +502,7 @@ export const DASHBOARD = {
   en: {
     overview: "Overview", runs: "Runs", compare: "Compare", filters: "Filters",
     source: "Source", model: "Model", period: "Period", all: "All",
-    hideNoise: "Hide single-turn noise", dark: "Dark", light: "Light", theme: "Theme",
+    hideNoise: "Hide background and single-turn runs", dark: "Dark", light: "Light", theme: "Theme",
     allTime: "All time", hour24: "Last 24 hours", day7: "Last 7 days", day30: "Last 30 days",
     overviewIntro: "Token usage, cache efficiency, and spend across your workflow runs.",
     runsIntro: "Search workflow runs and open a trace to inspect individual turns.",
@@ -532,7 +532,7 @@ export const DASHBOARD = {
   ru: {
     overview: "Обзор", runs: "Прогоны", compare: "Сравнение", filters: "Фильтры",
     source: "Источник", model: "Модель", period: "Период", all: "Все",
-    hideNoise: "Скрыть прогоны из одного хода", dark: "Тёмная", light: "Светлая", theme: "Тема",
+    hideNoise: "Скрыть фоновые и одноходовые прогоны", dark: "Тёмная", light: "Светлая", theme: "Тема",
     allTime: "Всё время", hour24: "Последние 24 часа", day7: "Последние 7 дней", day30: "Последние 30 дней",
     overviewIntro: "Расход токенов, эффективность кэша и стоимость прогонов.",
     runsIntro: "Найдите прогон и откройте трассировку, чтобы разобрать отдельные ходы.",

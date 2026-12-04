@@ -35,6 +35,7 @@ class Repository:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
         self.compressor = zstandard.ZstdCompressor()
+        self.decompressor = zstandard.ZstdDecompressor()
 
     def _transaction(self):
         return nullcontext() if self.conn.in_transaction else self.conn
@@ -113,7 +114,7 @@ class Repository:
         payload = self.conn.execute(
             "SELECT zstd_payload FROM blobs WHERE id = ?", (blob_id,)
         ).fetchone()[0]
-        return zstandard.ZstdDecompressor().decompress(payload)
+        return self.decompressor.decompress(payload)
 
     def write_turns(self, run_id: int, turns: Sequence[Turn]) -> None:
         # Prepare redacted, compressed payloads before taking the SQLite writer lock.

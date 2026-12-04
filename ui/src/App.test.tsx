@@ -332,8 +332,9 @@ test("resolves legacy #profiler and inspects overlapping turn indices by global 
   const drift = makeTurn({ id: 16, session_id: 4, turn_index: 1, cost_usd: null,
     cache_bust_reason: "prefix_drift_unconfirmed" });
   window.location.hash = "#profiler";
+  const background = { ...listed(), id: 2, run_kind: "background" as const };
   const api = mockApi({
-    "/api/runs": [listed()],
+    "/api/runs": [background, listed()],
     "/api/runs/1/trace": traceOf(baseRun, [first, confirmed, drift]),
     "/api/turns/11/detail": { overview: makeDiff(first), blocks: [], cache_diff: {} },
     "/api/turns/12/detail": { overview: makeDiff(confirmed), blocks: [],
@@ -371,6 +372,21 @@ test("resolves legacy #profiler and inspects overlapping turn indices by global 
   expect(api.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining([
     "/api/turns/12/detail", "/api/turns/16/detail",
   ]));
+});
+
+test("hides background and single-turn runs from Compare until the filter is cleared", async () => {
+  const foreground = listed();
+  const background = { ...foreground, id: 2, run_ids: [2], label: "Qwen background",
+    run_kind: "background" as const };
+  const single = { ...foreground, id: 3, run_ids: [3], label: "Single turn", is_single_turn: true };
+  window.location.hash = "#compare";
+  mockApi({ "/api/runs": [foreground, background, single] });
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByText("At least two runs are required to compare.");
+  await user.click(screen.getByRole("checkbox", { name: "Hide background and single-turn runs" }));
+  const baseline = await screen.findByLabelText<HTMLSelectElement>("Baseline");
+  expect(Array.from(baseline.options, (option) => option.value)).toEqual(["1", "2", "3"]);
 });
 
 test("renders Compare view for improvement, regression, and group mode (Median/p90)", async () => {
@@ -570,7 +586,7 @@ test("searches and sorts runs and sends sidebar filters to the API", async () =>
   await user.type(screen.getByRole("searchbox"), "Review");
   await waitFor(() => expect(screen.queryByRole("link", { name: "v1" })).toBeNull());
   await screen.findByRole("link", { name: "Review alpha" });
-  const noise = screen.getByRole("checkbox", { name: "Hide single-turn noise" });
+  const noise = screen.getByRole("checkbox", { name: "Hide background and single-turn runs" });
   expect((noise as HTMLInputElement).checked).toBe(true);
   await user.click(noise);
   expect(api.mock.calls.map(([url]) => url)).toContain("/api/runs?period=all&hide_noise=false&q=Review");

@@ -1,10 +1,12 @@
 import json
 from contextlib import asynccontextmanager, closing
+from dataclasses import asdict
 
 import httpx
 import pytest
 from typer.testing import CliRunner
 
+from burndiff.analysis import quadratic
 from burndiff.analysis.cache_diff import PreviousCall, analyze_cache
 from burndiff.cli import app
 from burndiff.demo import seed_demo
@@ -24,6 +26,225 @@ async def web_client(db):
         ) as client,
     ):
         yield client
+
+
+@pytest.mark.asyncio
+async def test_hide_noise_filters_background_and_single_turn_runs(tmp_path):
+    db = tmp_path / "noise.db"
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        for label, kind, count, model in (
+            ("work", "tagged", 2, "gpt-5.2"),
+            ("single", "tagged", 1, "gpt-5.2"),
+            ("Qwen background", "background", 100, "qwen3"),
+        ):
+            run = repo.upsert_run("proxy", label, label, meta={"run_kind": kind})
+            req = repo.store_blob({"messages": [{"role": "user", "content": label}]})
+            repo.write_turns(
+                run["id"],
+                [
+                    Turn(
+                        Session(),
+                        i,
+                        "openai_chat",
+                        model=model,
+                        usage=Usage(100),
+                        req_blob_id=req,
+                    )
+                    for i in range(count)
+                ],
+            )
+
+    async with web_client(db) as client:
+        for hide, expected in (
+            (True, {"work": (2, False)}),
+            (
+                False,
+                {
+                    "work": (2, False),
+                    "single": (1, True),
+                    "Qwen background": (100, False),
+                },
+            ),
+        ):
+            params = {"hide_noise": str(hide).lower()}
+            runs = (await client.get("/api/runs", params=params)).json()
+            overview = (await client.get("/api/overview", params=params)).json()
+            assert overview["totals"]["turns"] == sum(
+                turns for turns, _ in expected.values()
+            )
+            for entries in (runs, overview["top_runs"]):
+                assert {
+                    r["label"]: (r["turns"], r["is_single_turn"]) for r in entries
+                } == expected
+
+
+@pytest.mark.asyncio
+async def test_overview_prefix_and_cache_match_full_replay(tmp_path, monkeypatch):
+    db = tmp_path / "replay.db"
+    pricing = tmp_path / "pricing.json"
+    monkeypatch.setenv("BURNDIFF_PRICING_PATH", str(pricing))
+
+    def set_price(rate):
+        rates = {"input": rate, "cached_read": rate / 10, "output": rate}
+        pricing.write_text(json.dumps({"models": {"gpt-5.2": rates}}))
+
+    set_price(1)
+    heredoc = "python - <<EOF\n" + "print('details')\n" * 500 + "EOF"
+    code = (
+        'tools.exec_command({cmd:"cat src/a.py"});'
+        f"tools.exec_command({{cmd:{json.dumps(heredoc)}}});"
+    )
+    tool = {"type": "custom", "name": "exec"}
+    image = {"type": "input_image", "image_url": "data:image/jpeg;base64,YQ=="}
+    initial = [
+        {"type": "additional_tools", "tools": [tool]},
+        {"type": "reasoning", "summary": "Original plan"},
+        {"role": "user", "content": ["Inspect the file", image]},
+        {"type": "custom_tool_call", "name": "exec", "call_id": "batch", "input": code},
+    ]
+    result = {
+        "type": "custom_tool_call_output",
+        "call_id": "batch",
+        "is_error": True,
+        "output": [
+            {"exit_code": 1, "output": "missing"},
+            {"exit_code": 0, "output": "done"},
+            image,
+        ],
+    }
+    expanded = [*initial, result]
+    edited = list(expanded)
+    edited[1] = {"type": "reasoning", "summary": "Edited plan"}
+    # Keep the byte prefix at the compaction turn to prove it is discarded.
+    compacted = [*edited, {"role": "user", "content": "Resume after compaction"}]
+    final = [*compacted, {"role": "user", "content": "Finish"}]
+    history = [
+        initial,
+        expanded,
+        expanded,
+        edited,
+        compacted,
+        final,
+        final,
+        "Different shape",
+    ]
+
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run_id = repo.upsert_run("proxy", "replay", "Replay")["id"]
+        for i, entries in enumerate(history):
+            tools = (
+                [tool]
+                if i < 6
+                else [
+                    tool,
+                    {
+                        "type": "function",
+                        "name": "unused",
+                        "description": "Unused schema. " * 300,
+                    },
+                ]
+            )
+            request = {"input": entries, "instructions": "Investigate", "tools": tools}
+            repo.write_turns(
+                run_id,
+                [
+                    Turn(
+                        Session(),
+                        i,
+                        "openai_responses",
+                        model="gpt-5.2",
+                        usage=Usage(5000, 100),
+                        is_compaction=i == 4,
+                        req_blob_id=repo.store_blob(request),
+                    )
+                ],
+            )
+
+    parts = []
+    prompt_blocks = quadratic.prompt_blocks
+
+    def observe(provider, request, *, state):
+        parts.append(
+            (
+                state.offset,
+                len(request["input"]) if isinstance(request["input"], list) else None,
+            )
+        )
+        return prompt_blocks(provider, request, state=state)
+
+    monkeypatch.setattr(quadratic, "prompt_blocks", observe)
+
+    def analyze():
+        with closing(connect(db, read_only=True)) as conn:
+            return quadratic.analyze_run(conn, quadratic.workflow_runs(conn)[0])
+
+    async with web_client(db) as client:
+
+        async def reports():
+            return [
+                (await client.get(path)).raise_for_status().json()
+                for path in ("/api/overview", "/api/runs", f"/api/runs/{run_id}")
+            ]
+
+        cold = await reports()
+        burn = analyze()
+        assert parts == [
+            (0, 4),
+            (4, 1),
+            (5, 0),
+            (0, 5),
+            (0, 6),
+            (6, 1),
+            (0, 7),
+            (0, None),
+        ]
+        assert await reports() == cold
+        assert len(parts) == len(history)
+
+        calls = [b for b in burn.sessions[0].blocks if b.kind == "tool_call"]
+        assert [
+            (b.target_path, b.is_error, b.from_exec, b.replayed_event) for b in calls
+        ] == [
+            ("src/a.py", True, True, False),
+            (None, False, True, False),
+            ("src/a.py", True, True, True),
+            (None, False, True, True),
+        ]
+        assert [(b.first_seen_turn, b.last_seen_turn) for b in calls] == [
+            (0, 3)
+        ] * 2 + [(4, 6)] * 2
+        assert {"thinking", "image", "tool_schema"} <= {
+            b.kind for b in burn.sessions[0].blocks
+        }
+        assert cold[2]["findings"]["schema_tax"]
+        assert cold[0]["waste_summary"]["cost_usd"] > 0
+
+        def replay_all(repo, db_identity, turns, boundaries):
+            return quadratic._lifetimes(repo, turns, boundaries, use_prefix=False)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(quadratic, "_cached_lifetimes", replay_all)
+            assert json.dumps(asdict(analyze())) == json.dumps(asdict(burn))
+            assert json.dumps(await reports()) == json.dumps(cold)
+
+        parsed = len(parts)
+        set_price(2)
+        overview, [run], detail = await reports()
+        assert len(parts) == parsed
+        assert (
+            overview["totals"]["cost_usd"]
+            == run["cost_usd"]
+            == detail["metrics"]["cost_usd"]
+        )
+        assert run["cost_usd"] == pytest.approx(cold[1][0]["cost_usd"] * 2)
+        assert detail["flamegraph"]["quadratic_cost_usd"] == pytest.approx(
+            cold[2]["flamegraph"]["quadratic_cost_usd"] * 2
+        )
+        assert overview["waste_summary"]["cost_usd"] == pytest.approx(
+            cold[0]["waste_summary"]["cost_usd"] * 2
+        )
 
 
 @pytest.mark.asyncio

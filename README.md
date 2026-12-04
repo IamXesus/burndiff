@@ -14,13 +14,13 @@ Download the wheel from the `python-distributions` CI artifact or build it from
 source. The wheel requires Python 3.12 or later and includes the web UI.
 
 ```sh
-uvx --from ./dist/burndiff-0.3.0-py3-none-any.whl burndiff --version
-uvx --from ./dist/burndiff-0.3.0-py3-none-any.whl burndiff demo
+uvx --from ./dist/burndiff-0.3.1-py3-none-any.whl burndiff --version
+uvx --from ./dist/burndiff-0.3.1-py3-none-any.whl burndiff demo
 ```
 
-The version command prints `0.3.0`. Add `--offline` to `uvx` once the required
+The version command prints `0.3.1`. Add `--offline` to `uvx` once the required
 Python environment and dependencies are cached. To install into an active Python
-environment, run `pip install ./dist/burndiff-0.3.0-py3-none-any.whl`.
+environment, run `pip install ./dist/burndiff-0.3.1-py3-none-any.whl`.
 
 The demo seeds two synthetic runs, `v1` and `v2`. Open Overview at
 http://127.0.0.1:8788, then open a run from Runs or select both versions in
@@ -155,8 +155,8 @@ messages. Captures and imports sharing a Kandev task can appear in the same
 run. A confirmed proxy/Codex match counts once in analytics. For calls outside
 Kandev, a stable cache key or thread identity groups calls into a run. Calls
 without either context fall into provider/model background runs. The web UI
-hides single-turn noise by default. Use explicit tags to override automatic
-classification, for example to label the planning stage.
+hides background and single-turn runs by default. Use explicit tags to override
+automatic classification, for example to label the planning stage.
 
 ```text
 http://127.0.0.1:8787/t/flow=kandev,ver=v12,stage=plan,run=task-42/v1/chat/completions
