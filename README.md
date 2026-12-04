@@ -224,12 +224,19 @@ and `cache-diff` report the original loss relative to the previous cache.
 `tags`. `waste_summary` counts savings for each block once. The flamegraph's
 `cost_usd` metric attributes input cost.
 
+Codex code-mode batches appear as individual tool operations in the flamegraph
+and findings. The batch's code and text output tokens are distributed across its
+operations. Image payloads use a size-based estimate of 256 to 1,600 tokens
+per image.
+
 ## Local pricing
 
 Built-in rates are in USD per million tokens. Estimated rates for Neon,
 Hydrogen, and Argon use Gemini 3.1 Pro pricing. Sol, Astra, and Terra use
-GPT-5.2 pricing. Define local rates and aliases in `~/.burndiff/pricing.toml`, or
-set `BURNDIFF_PRICING_PATH` to use another file.
+GPT-5.2 pricing. Set `BURNDIFF_PRICING_PATH` to a JSON or TOML catalog. Without
+this setting, burndiff reads `~/.burndiff/pricing.json` and uses
+`~/.burndiff/pricing.toml` when the JSON file is absent. Both formats use
+`models` and `aliases` mappings.
 
 ```toml
 [models."local-model"]
@@ -245,8 +252,16 @@ my-model = "local-model"
 
 Omitted cache-write rates use the `input` rate. Changes apply on the next
 operation. A local override takes precedence over recorded costs, and older
-records without a cost can be priced from available rates. Missing or invalid
-pricing files fall back to the built-in catalog.
+records without a cost can be priced from available rates. An unavailable or
+invalid selected catalog leaves the built-in rates in effect, including zero
+rates for `Qwen*`, `RedHatAI/*`, `*-nvfp4`, `*-oq4*`, `ollama/*`, `vllm/*`,
+and `local/*`.
+
+Run metrics and `waste_summary` sum the known `cost_usd`, report
+`unpriced_turns`, and set `cost_partial` when the total combines priced and
+unpriced turns. For `waste_summary`, the count covers turns carrying blocks
+with estimated savings. If none of the relevant turns can be priced,
+`cost_usd` is null. An empty total is zero.
 
 ## Build and test
 

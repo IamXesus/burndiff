@@ -17,6 +17,7 @@ from burndiff.analysis.detectors import (
     tool_output_explosion,
 )
 from burndiff.analysis.pricing import (
+    CostAccumulator,
     PricingCatalog,
     load_pricing,
     resolve_bust_cost,
@@ -28,7 +29,6 @@ from burndiff.analysis.quadratic import (
     DEFAULT_STAGE,
     TURN_CONTEXT_SQL,
     TURN_IDENTITY_SQL,
-    BlockBurn,
     FlameNode,
     RunBurn,
     WorkflowRun,
@@ -273,6 +273,42 @@ def _impact_payload(item: FindingImpact) -> dict:
     }
 
 
+def _waste_summary(burn: RunBurn, savings: dict[int, int]) -> dict:
+    saved_tokens = priced = unpriced = 0
+    known_cost = 0.0
+    for session in burn.sessions:
+        ranges = []
+        for block in session.blocks:
+            if tokens := savings.get(id(block), 0):
+                saved_tokens += tokens
+                known_cost += block.quadratic_cost_usd * (tokens / block.quadratic_tokens)
+                ranges.append((block.first_seen_turn, block.last_seen_turn))
+        if not ranges:
+            continue
+        windows = iter(ranges)  # Session blocks are ordered by first_seen_turn.
+        interval = next(windows, None)
+        end = -1
+        for turn in session.turns:
+            index = turn["turn_index"]
+            while interval is not None and interval[0] <= index:
+                end = max(end, interval[1])
+                interval = next(windows, None)
+            if index <= end:
+                if turn["cost_usd"] is None:
+                    unpriced += 1
+                else:
+                    priced += 1
+    costs = CostAccumulator()
+    costs.add_cost(known_cost, turns=priced)
+    costs.add_cost(None, turns=unpriced)
+    return {
+        "tokens": saved_tokens,
+        "cost_usd": costs.cost_usd,
+        "unpriced_turns": costs.unpriced_turns,
+        "cost_partial": costs.cost_partial,
+    }
+
+
 def _findings(burn: RunBurn) -> tuple[dict, list[dict], dict]:
     explosions = sorted(
         tool_output_explosion(burn),
@@ -330,18 +366,12 @@ def _findings(burn: RunBurn) -> tuple[dict, list[dict], dict]:
         ],
     }
     tags: dict[int, list[str]] = {}
-    savings: dict[int, tuple[int, float | None]] = {}
-
-    def full_savings(block: BlockBurn) -> None:
-        savings[id(block)] = (
-            block.quadratic_tokens,
-            block.quadratic_cost_usd if block.cost_known else None,
-        )
+    savings: dict[int, int] = {}
 
     for item in explosions:
         key = id(item.block)
         tags[key] = ["tool_output_explosion"]
-        savings[key] = item.saved_tokens, item.saved_cost_usd
+        savings[key] = item.saved_tokens
     for name, items, block_field in (
         ("file_reread", rereads, "reads"),
         ("thrashing_loop", loops, "calls"),
@@ -351,7 +381,7 @@ def _findings(burn: RunBurn) -> tuple[dict, list[dict], dict]:
             for block in getattr(item, block_field):
                 tags.setdefault(id(block), []).append(name)
             for block in item.saved_blocks:
-                full_savings(block)
+                savings[id(block)] = block.quadratic_tokens
 
     blocks = sorted(
         (block for session in burn.sessions for block in session.blocks),
@@ -378,16 +408,7 @@ def _findings(burn: RunBurn) -> tuple[dict, list[dict], dict]:
         }
         for block in blocks
     ]
-    contributions = [(tokens, cost) for tokens, cost in savings.values() if tokens]
-    waste_summary = {
-        "tokens": sum(tokens for tokens, _ in contributions),
-        "cost_usd": (
-            None
-            if any(cost is None for _, cost in contributions)
-            else sum((cost for _, cost in contributions), 0.0)
-        ),
-    }
-    return payload, culprits, waste_summary
+    return payload, culprits, _waste_summary(burn, savings)
 
 
 @router.get("/compare")

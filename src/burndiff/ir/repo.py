@@ -148,8 +148,8 @@ class Repository:
                     INSERT INTO blocks (
                         turn_id, block_index, kind, role, content_hash, first_seen_turn,
                         last_seen_turn, target_path, tool_name, args_hash, is_error,
-                        preview_200c, blob_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        preview_200c, blob_id, token_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         (
@@ -166,6 +166,7 @@ class Repository:
                             block.is_error,
                             preview,
                             self._blob(digest, payload, size),
+                            block.token_count,
                         )
                         for index, (
                             block,

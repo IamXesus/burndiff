@@ -149,6 +149,7 @@ class BlockBurn:
     run_percent: float = 0
     cost_known: bool = True
     turns_alive: int = 0
+    from_exec: bool = False
 
     @property
     def category(self) -> str:
@@ -234,7 +235,11 @@ def _lifetimes(
             key = identity, occurrences[identity]
             occurrences[identity] += 1
             existing = active.get(key)
-            event = position if position[0] in ("call", "result") else None
+            event = (
+                position  # Includes the operation or image index for an exec.
+                if position[0] in ("call", "result")
+                else None
+            )
             if existing is None:
                 existing = BlockBurn(
                     turn["session_id"],
@@ -248,7 +253,15 @@ def _lifetimes(
                     block.is_error,
                     replayed_event=event in seen_events,
                     first_seen_turn=index,
-                    direct_tokens=count_tokens(text) if text else 0,
+                    direct_tokens=(
+                        block.token_count
+                        if block.token_count is not None
+                        else count_tokens(text)
+                        if text
+                        else 0
+                    ),
+                    from_exec=block.kind == "tool_call"
+                    and block.token_count is not None,
                 )
                 blocks.append(existing)
                 if event is not None:
@@ -306,6 +319,8 @@ def _lifetimes(
             first_seen_turn=first,
             last_seen_turn=end,
             direct_tokens=max(0, n),
+            # Only expanded exec calls supply an allocated call-token count.
+            from_exec=row["kind"] == "tool_call" and row["token_count"] is not None,
         )
         key = block.tool_name, block.args_hash
         if block.kind == "tool_call" and block.tool_name:

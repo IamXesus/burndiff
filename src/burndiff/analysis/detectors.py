@@ -138,6 +138,7 @@ def file_reread(run: RunBurn) -> list[FileReread]:
                 block.kind == "file_read"
                 and block.target_path
                 and not block.replayed_event
+                and not block.is_error
             ):
                 path = posixpath.normpath(block.target_path.replace("\\", "/"))
                 paths[path].append(block)
@@ -224,11 +225,15 @@ def schema_tax(run: RunBurn) -> list[SchemaTax]:
         called = {
             block.tool_name for block in session.blocks if block.kind == "tool_call"
         }
+        if any(block.from_exec for block in session.blocks):
+            called.add("exec")
         unused = tuple(sorted(declared - called))
         input_tokens = sum(turn["input_tokens"] for turn in session.turns)
         schema_tokens = sum(block.quadratic_tokens for block in schemas)
         percent = 100 * schema_tokens / input_tokens if input_tokens else 0
-        if schema_tokens * 5 > input_tokens or unused:
+        if schema_tokens >= 2000 or (
+            input_tokens and schema_tokens * 50 >= input_tokens
+        ):
             saved = [block for block in schemas if block.tool_name in unused]
             findings.append(
                 SchemaTax(

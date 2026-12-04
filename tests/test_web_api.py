@@ -359,6 +359,49 @@ async def test_neon_budget_caps_loss_but_keeps_original_diagnosis(
 
 
 @pytest.mark.asyncio
+async def test_run_cost_and_waste_keep_the_priced_share_of_mixed_turns(
+    tmp_path, monkeypatch
+):
+    db = tmp_path / "partial.db"
+    monkeypatch.setenv("BURNDIFF_PRICING_PATH", str(tmp_path / "absent"))
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run_id = repo.upsert_run("codex", "mixed", "mixed")["id"]
+        repo.write_turns(
+            run_id,
+            [
+                Turn(
+                    Session(),
+                    i,
+                    "openai",
+                    model="gpt-6.2-sol" if i < 60 else "gpt-5.6-luna",
+                    usage=Usage(2000, 100),
+                    blocks=[Block("tool_result", "fixture", token_count=2000)]
+                    if i == 0
+                    else [],
+                )
+                for i in range(61)
+            ],
+        )
+        repo.complete_run(run_id, 0)
+    async with web_client(db) as client:
+        result = await client.get(f"/api/runs/{run_id}")
+        assert result.status_code == 200
+        detail = result.json()
+    for metrics in (detail["metrics"], detail["stages"]["default"]):
+        assert metrics["turns"] == 61
+        assert metrics["cost_usd"] == pytest.approx(60 * 0.0049)
+        assert metrics["unpriced_turns"] == 1
+        assert metrics["cost_partial"] is True
+    assert detail["waste_summary"] == {
+        "tokens": 61 * 1500,
+        "cost_usd": pytest.approx(60 * 0.0035 * (1500 / 2000)),
+        "unpriced_turns": 1,
+        "cost_partial": True,
+    }
+
+
+@pytest.mark.asyncio
 async def test_legacy_null_costs_and_zero_live_repricing_across_reports(
     tmp_path, monkeypatch
 ):
@@ -425,6 +468,8 @@ async def test_legacy_null_costs_and_zero_live_repricing_across_reports(
         for surface in (detail["metrics"], turn, drawer):
             assert surface["cost_usd"] == cost
             assert surface["cache_bust_cost_usd"] == bust
+        assert detail["metrics"]["unpriced_turns"] == int(cost is None)
+        assert detail["metrics"]["cost_partial"] is False
         if run_id == 1:
             assert (turn["uncached_tokens"], turn["bust_budget_tokens"]) == (500, 800)
             assert detail["budget_breakdown"]["bust_budget_cost_usd"] == (
@@ -463,6 +508,8 @@ async def test_legacy_null_costs_and_zero_live_repricing_across_reports(
                 "cost_usd": None
                 if file_cost is None
                 else pytest.approx(file_cost * 1.5),
+                "unpriced_turns": int(file_cost is None),
+                "cost_partial": False,
             }
             comparison = (
                 await client.get("/api/compare", params={"a": 1, "b": 2})

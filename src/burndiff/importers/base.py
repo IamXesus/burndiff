@@ -15,7 +15,12 @@ from burndiff.ir.classify import extract_kandev_meta
 from burndiff.ir.models import Block, Usage
 from burndiff.ir.repo import Repository
 from burndiff.ir.scrub import content_text, scrub
-from burndiff.ir.tokens import count_tokens
+from burndiff.ir.tokens import (
+    IMAGE_DATA_URI,
+    base64_bytes,
+    count_tokens,
+    estimate_image_tokens,
+)
 
 
 class Format(StrEnum):
@@ -59,12 +64,17 @@ def estimated_usage(blocks: list[Block]) -> Usage:
     input_tokens = 0
     output_tokens = 0
     for block in blocks:
-        if isinstance(block.content, str) and block.content:
-            count = count_tokens(block.content)
-            if block.role == "assistant":
-                output_tokens += count
-            else:
-                input_tokens += count
+        count = block.token_count
+        if count is None:
+            count = (
+                count_tokens(block.content)
+                if isinstance(block.content, str) and block.content
+                else 0
+            )
+        if block.role == "assistant":
+            output_tokens += count
+        else:
+            input_tokens += count
     return Usage(input_tokens, output_tokens, source="estimated")
 
 
@@ -74,6 +84,80 @@ def text_parts(value: object) -> object:
     ):
         return "\n".join(part["text"] for part in value)
     return value
+
+
+def split_images(value: object, role: str | None) -> tuple[object, list[Block]]:
+    """Split vision inputs from text, retaining a compact identity for history replay."""
+    images = []
+    removed = object()
+
+    def image(source: str, byte_len: int) -> None:
+        digest = hashlib.sha256(source.encode("utf-8", errors="replace")).hexdigest()
+        images.append(
+            Block(
+                "image",
+                f"Image ({byte_len} bytes, sha256 {digest})",
+                role,
+                token_count=estimate_image_tokens(byte_len),
+            )
+        )
+
+    def strip(item: object) -> object:
+        if isinstance(item, str):
+
+            def replace(match):
+                image(match[0], base64_bytes(match["data"]))
+                return ""
+
+            cleaned = IMAGE_DATA_URI.sub(replace, item)
+            return removed if item and not cleaned else cleaned
+        if isinstance(item, list):
+            return [cleaned for part in item if (cleaned := strip(part)) is not removed]
+        if isinstance(item, dict):
+            inline = obj(item.get("inlineData", item.get("inline_data")))
+            url = item.get("image_url")
+            source = obj(item.get("source")) if item.get("type") == "image" else {}
+            if inline and str(
+                inline.get("mimeType", inline.get("mime_type", ""))
+            ).startswith("image/"):
+                data = string(inline.get("data")) or ""
+                image(data, base64_bytes(data))
+                return removed
+            if item.get("type") in ("input_image", "image_url", "image") or isinstance(
+                url, (str, dict)
+            ):
+                data = string(source.get("data"))
+                locator = (
+                    string(url)
+                    or string(obj(url).get("url"))
+                    or string(source.get("url"))
+                )
+                locator = data or locator or content_text(item)
+                byte_len = base64_bytes(data) if data else 0
+                if locator.startswith("data:") and ";base64," in locator:
+                    byte_len = base64_bytes(locator.split(";base64,", 1)[1])
+                image(locator, byte_len)
+                return removed
+            cleaned = {
+                key: value
+                for key, part in item.items()
+                if (value := strip(part)) is not removed
+            }
+            if "text" in item and "text" not in cleaned:
+                # Drop the vision-only text part, including its type wrapper.
+                return removed
+            return cleaned
+        return item
+
+    text = strip(value)
+    return ("" if text is removed else text), images
+
+
+def content_blocks(kind: str, value: object, role: str | None) -> list[Block]:
+    text, images = split_images(value, role)
+    text = text_parts(text)
+    blocks = [Block(kind, text, role)] if text != "" or not images else []
+    return blocks + images
 
 
 def tool_details(name: object, args: object) -> tuple[str | None, str | None]:

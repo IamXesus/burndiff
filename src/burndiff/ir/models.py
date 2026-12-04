@@ -29,6 +29,7 @@ class Block:
     tool_name: str | None = None
     args: object = None
     is_error: bool = False
+    token_count: int | None = None
 
 
 @dataclass

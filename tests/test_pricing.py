@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from burndiff.analysis.pricing import (
@@ -125,3 +127,56 @@ def test_pricing_snapshots_alias_cycles_and_stored_cost_priority(tmp_path, monke
     path.write_text("[models.", encoding="utf-8")
     assert price_for("gpt-5.2") == price_for("gpt-5.2", catalog=default)
     assert price_for("gpt-5.2", catalog=custom) == Price(4, 1, 4, 4, 10)
+
+
+def test_pricing_prefers_env_then_json_then_toml_when_json_is_absent(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BURNDIFF_PRICING_PATH", raising=False)
+    directory = tmp_path / ".burndiff"
+    directory.mkdir()
+    (directory / "pricing.toml").write_text(
+        "[models.gpt-5]\ninput=9\ncached_read=1\noutput=3\n"
+    )
+    default_json = directory / "pricing.json"
+    default_json.write_text(
+        json.dumps(
+            {
+                "models": {"gpt-5": {"input": 7, "cached_read": 1, "output": 3}},
+            }
+        )
+    )
+    override = tmp_path / "custom.rates"
+    override.write_text(
+        json.dumps(
+            {
+                "models": {"gpt-5": {"input": 5, "cached_read": 1, "output": 3}},
+            }
+        )
+    )
+    monkeypatch.setenv("BURNDIFF_PRICING_PATH", str(override))
+    assert price_for("gpt-5").input == 5
+    monkeypatch.delenv("BURNDIFF_PRICING_PATH")
+    assert price_for("gpt-5").input == 7
+    default_json.write_text("{broken")
+    assert price_for("gpt-5").input == 1.25
+    default_json.unlink()
+    assert price_for("gpt-5").input == 9
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "Qwen3",
+        "RedHatAI/model",
+        "model-nvfp4",
+        "model-oq4-k",
+        "ollama/run",
+        "vllm/run",
+        "local/run",
+    ],
+)
+def test_local_and_quantized_models_have_known_zero_cost(model, tmp_path, monkeypatch):
+    monkeypatch.setenv("BURNDIFF_PRICING_PATH", str(tmp_path / "absent"))
+    assert cost_usd(model, Usage(10_000, 100)) == 0.0
