@@ -55,61 +55,67 @@ _USAGE_CONTAINERS = {
 }
 
 
+@ijson.coroutine
+def _select_usage(result: dict):
+    stack = []
+    field = None
+    while True:
+        event, value = yield
+        if event == "map_key":
+            field = value
+        elif event in ("start_map", "start_array"):
+            # An array cannot contribute provider fields at an object path.
+            prefix = (*stack[-1], field) if stack else ()
+            stack.append(prefix if event == "start_map" else (*prefix, None))
+            field = None
+        elif event in ("end_map", "end_array"):
+            stack.pop()
+            field = None
+        elif event in ("number", "string") and stack:
+            path = stack[-1]
+            rest = path[1:] if path and path[0] in ("message", "response") else path
+            keep_id = not rest and field in _ID_FIELDS and isinstance(value, str)
+            keep_usage = bool(rest) and all(
+                part in _USAGE_CONTAINERS for part in rest
+            )
+            if keep_id or (
+                keep_usage and field in _USAGE_FIELDS and type(value) is int
+            ):
+                node = result
+                for part in path:
+                    node = node.setdefault(part, {})
+                node[field] = value
+            field = None
+
+
 class _UsageEvent:
     """Project usage and IDs even when the SSE event embeds a large response."""
 
     def __init__(self) -> None:
-        self.result = {}
-        self.parser = ijson.basic_parse_coro(self._select())
+        self.result: dict = {}
+        # Keep the C-extension coroutine graph acyclic: yajl2_c is not GC-tracked.
+        self.parser = ijson.basic_parse_coro(_select_usage(self.result))
         self.failed = False
 
-    @ijson.coroutine
-    def _select(self):
-        stack = []
-        field = None
-        while True:
-            event, value = yield
-            if event == "map_key":
-                field = value
-            elif event in ("start_map", "start_array"):
-                # An array cannot contribute provider fields at an object path.
-                prefix = (*stack[-1], field) if stack else ()
-                stack.append(prefix if event == "start_map" else (*prefix, None))
-                field = None
-            elif event in ("end_map", "end_array"):
-                stack.pop()
-                field = None
-            elif event in ("number", "string") and stack:
-                path = stack[-1]
-                rest = path[1:] if path and path[0] in ("message", "response") else path
-                keep_id = not rest and field in _ID_FIELDS and isinstance(value, str)
-                keep_usage = bool(rest) and all(
-                    part in _USAGE_CONTAINERS for part in rest
-                )
-                if keep_id or (
-                    keep_usage and field in _USAGE_FIELDS and type(value) is int
-                ):
-                    node = self.result
-                    for part in path:
-                        node = node.setdefault(part, {})
-                    node[field] = value
-                field = None
-
     def feed(self, chunk: bytes) -> None:
-        if not self.failed:
-            try:
-                self.parser.send(chunk)
-            except ijson.JSONError:
-                self.failed = True
+        if self.parser is None:
+            return
+        try:
+            self.parser.send(chunk)
+        except ijson.JSONError:
+            self.failed = True
+            self.parser = None
 
     def finish(self) -> dict | None:
-        if not self.failed:
-            try:
-                self.parser.close()
-            except ijson.JSONError:
-                return None
-            return self.result
-        return None
+        parser, self.parser = self.parser, None
+        if self.failed or parser is None:
+            return None
+        try:
+            parser.close()
+        except ijson.JSONError:
+            self.failed = True
+            return None
+        return self.result
 
 
 class SSE:
@@ -208,16 +214,21 @@ class _Deflate:
         return self.decoder.eof
 
 
-class _Zstd:
+class _ZstdSink:
     def __init__(self, write: Callable[[bytes], None]):
-        self.write_decoded = write
-        self.writer = zstandard.ZstdDecompressor().stream_writer(
-            self, write_size=_CHUNK
-        )
+        self._write = write
 
     def write(self, data: bytes) -> int:
-        self.write_decoded(data)
+        self._write(data)
         return len(data)
+
+
+class _Zstd:
+    def __init__(self, write: Callable[[bytes], None]):
+        # ZstdDecompressionWriter is not GC-tracked, so keep the sink separate.
+        self.writer = zstandard.ZstdDecompressor().stream_writer(
+            _ZstdSink(write), write_size=_CHUNK
+        )
 
     def feed(self, chunk: bytes) -> None:
         self.writer.write(chunk)
@@ -262,12 +273,14 @@ class ResponseCapture:
         self.body = BoundedBytes(TEE_LIMIT)
         self.usage = ResponseUsage(provider)
         self.sse = SSE(self.usage.consume, usage_only=True) if event_stream else None
-        self.decoder = DecodedBody(encoding, self._capture)
+        body, sse = self.body, self.sse
 
-    def _capture(self, chunk: bytes) -> None:
-        self.body.add(chunk)
-        if self.sse:
-            self.sse.feed(chunk)
+        def capture(chunk: bytes) -> None:
+            body.add(chunk)
+            if sse is not None:
+                sse.feed(chunk)
+
+        self.decoder = DecodedBody(encoding, capture)
 
     def feed(self, raw: bytes) -> None:
         self.decoder.feed(raw)

@@ -1,8 +1,10 @@
 import asyncio
+import gc
 import gzip
 import json
 import logging
 import socket
+import weakref
 from contextlib import asynccontextmanager, closing
 from urllib.parse import quote
 
@@ -14,7 +16,14 @@ from typer.testing import CliRunner
 
 from burndiff.cli import app as cli
 from burndiff.ir.db import connect
-from burndiff.proxy.capture import REQUEST_LIMIT, TEE_LIMIT
+from burndiff.proxy.capture import (
+    REQUEST_LIMIT,
+    SSE,
+    TEE_LIMIT,
+    ResponseCapture,
+    _UsageEvent,
+    _Zstd,
+)
 from burndiff.proxy.server import create_app
 
 CHAT = "/v1/chat/completions"
@@ -759,3 +768,40 @@ async def test_kandev_luna_has_own_cache_session_and_compaction_keeps_thread(tmp
         ("thread:01a1c04c", "thread:01a1c04c", "pck:01a1c04c", 0, 3, 0, 0, "default"),
         ("kandev:c1ed", "Уточнённый заголовок", "pck:main", 0, 2, 1, 0, "spec"),
     ]
+
+
+def test_capture_releases_c_extension_objects_without_cycles():
+    events = []
+    sse = SSE(events.append, usage_only=True)
+    for index in range(100):
+        sse.feed(_sse({"type": "response.output_text.delta", "delta": f"chunk {index}"}))
+    sse.feed(b"data: {not-json\n\n")
+    sse.feed(b'data: {"type":"response.completed","response":{"id":"r1","usage":{"input_tokens":10}}}\n\n')
+    sse.feed(b'data: {"truncated":')
+    event_ref = weakref.ref(sse.event)
+    del sse
+    assert event_ref() is None
+    assert events[-1]["response"]["usage"]["input_tokens"] == 10
+
+    payload = _sse(
+        {
+            "type": "response.completed",
+            "response": {"id": "resp_zstd", "model": "gpt-5", "usage": {"input_tokens": 5}},
+        }
+    )
+    refs = []
+    for encoding, raw in (
+        ("", payload),
+        ("gzip", gzip.compress(payload)),
+        ("zstd", zstandard.ZstdCompressor().compress(payload)),
+    ):
+        capture = ResponseCapture("openai_responses", encoding, True)
+        capture.feed(raw)
+        assert capture.usage.response_id == "resp_zstd"
+        refs.append(weakref.ref(capture))
+        refs.extend(weakref.ref(decoder) for decoder in capture.decoder.decoders)
+        del capture
+
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+    assert not any(isinstance(obj, (_UsageEvent, _Zstd)) for obj in gc.get_objects())
