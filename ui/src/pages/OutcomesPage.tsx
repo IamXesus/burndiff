@@ -38,6 +38,14 @@ export function OutcomesPage({ lang, task }: { lang: Lang; task?: string }) {
   const label = (key: string) => key === "qa" ? "QA" : labels[key] ?? key.replaceAll("_", " ");
   const cost = (item: Cost) => `${fmtUsd(item.known_usd)} · ${item.priced}/${item.calls}`;
   const trees = task ? data.trees.filter(tree => tree.tasks.some(node => node.task_id === task)) : data.trees;
+  const taskName = (tree: Tree) => {
+    const root = tree.tasks.find(node => node.task_id === tree.root_id);
+    const mr = root?.gitlab[0];
+    const run = root?.attempts.find(attempt => attempt.invocations.length)?.invocations[0];
+    if (mr) return `GitLab ${mr.project_id}!${mr.iid}`;
+    if (run) return `${ru ? "Прогон" : "Run"} #${run.run_id}`;
+    return `${ru ? "Задача" : "Task"} ${tree.root_id.slice(0, 8)}`;
+  };
   return <div className="screen outcomes" onKeyDown={event => {
     if (event.key !== "Escape") return;
     const details = (event.target as HTMLElement).closest("details[open]");
@@ -46,21 +54,27 @@ export function OutcomesPage({ lang, task }: { lang: Lang; task?: string }) {
       details.querySelector("summary")?.focus();
     }
   }}>
-    <header className="screen-heading"><h1>{copy.outcomes}</h1>
-      <p>{ru ? "Файл Kandev" : "Kandev sidecar"}: {label(data.connection.sidecar)} · {ru ? "Экспортёр" : "Producer"}: {label(data.connection.producer)} · {ru ? "Прямое подключение: нет" : "Direct connection: no"}</p>
-      <p>{ru ? "Оценка по тарифам API, не фактические расходы. Покрытие: с ценой / все вызовы." : "API rate estimates, not actual spend. Coverage: priced / all calls."}</p>
+    <header className="screen-heading"><h1>{task ? copy.outcomes : ru ? "Сколько стоит выпущенная задача?" : "What does a shipped task cost?"}</h1>
+      <p>{ru ? "Делим расходы на завершённые задачи, включая неудачные, на число подтверждённых выпусков. Это оценка по тарифам API, не счёт за услуги." : "Spend on closed tasks, including failures, divided by verified releases. This is a rate estimate, not a bill."}</p>
     </header>
-    {!task && !!trees.length && <WorkflowLab trees={trees} lang={lang} />}
     {task ? <p><a href="#outcomes">← {ru ? "Все поставки" : "All deliveries"}</a> · {task}</p> : <section className="panel">
-      <h2>{ru ? "На подтверждённый релиз" : "Per verified release"} · {fmtUsd(data.per_delivery_usd)}</h2>
+      <h2>{data.per_delivery_usd == null ? (ru ? "Стоимость пока неизвестна" : "Cost not yet known") : `${ru ? "На подтверждённый релиз" : "Per verified release"} · ${fmtUsd(data.per_delivery_usd)}`}</h2>
+      {data.per_delivery_usd == null && <p>{!data.delivered ? (ru ? "Нет подтверждений выпуска. Нужна выгрузка Kandev со связями задач и событиями релиза. Один статус REVIEW не подтверждает выпуск." : "No verified releases. Import Kandev task links and release evidence. REVIEW alone is not a release.") : (ru ? "Для части завершённых задач не хватает вызовов или тарифов. Проверьте их в списке ниже." : "Some closed tasks lack calls or prices. Check the tasks below.")}</p>}
+      <details><summary>{ru ? "Какие данные вошли в расчёт" : "Calculation details"}</summary>
       <p>{ru ? "Расходы ÷ релизы" : "Spend ÷ releases"}: {fmtUsd(data.closed.known_usd)} ÷ {data.delivered} · {ru ? "Неудачи" : "Failures"}: {data.failed} · {data.closed.priced}/{data.closed.calls}</p>
-      {data.per_delivery_usd == null && <p>{!data.delivered ? (ru ? "Нет подтверждённых релизов." : "No verified releases.") : (ru ? "Недостаточно данных о вызовах или ценах." : "Incomplete call or price coverage.")}</p>}
       <p>{ru ? "Вне расчёта" : "Excluded"}: {label("pending")} ({data.pending.roots}) {cost(data.pending)} · {label("unknown")} ({data.unknown.roots}) {cost(data.unknown)}</p>
       <p>{ru ? "Без связи с задачей" : "Unlinked"}: {cost(data.unlinked)} · GitLab: {data.unlinked_mrs}</p>
+      </details>
     </section>}
+    <details className="panel"><summary>{ru ? "Источники и полнота данных" : "Sources and coverage"}</summary>
+      <p>{ru ? "Файл Kandev" : "Kandev sidecar"}: {label(data.connection.sidecar)} · {ru ? "Экспортёр" : "Producer"}: {label(data.connection.producer)} · {ru ? "Прямое подключение: нет" : "Direct connection: no"}</p>
+      <p>{ru ? "Покрытие: вызовы с ценой / все вызовы." : "Coverage: priced calls / all calls."}</p>
+    </details>
+    {!task && !!trees.length && <WorkflowLab trees={trees} lang={lang} />}
     {!trees.length && <p>{ru ? "Нет данных для дерева. Проверьте выгрузку Kandev или импортируйте снимок:" : "No matching tree. Check the Kandev export or import a snapshot:"} <code>burndiff import --metadata outcomes.json</code></p>}
     {trees.map(tree => <details className="panel" key={tree.root_id} open={!!task}>
-      <summary>{tree.root_id} · {label(tree.state)} · {cost(tree)}</summary>
+      <summary>{taskName(tree)} · {label(tree.state)} · {cost(tree)}</summary>
+      <p>{ru ? "Корневая задача" : "Root task"}: {tree.root_id}</p>
       <p>{ru ? "Релиз" : "Release"}: {tree.release ?? "—"} · {ru ? "Длительность" : "Elapsed"}: {tree.elapsed_seconds == null ? "—" : `${tree.elapsed_seconds} ${ru ? "с" : "s"}`} · {ru ? "В том числе доработки" : "Includes rework"}: {fmtUsd(tree.returns.known_usd)}</p>
       {!!tree.issues.length && <p>{tree.issues.map(label).join(" · ")}</p>}
       {tree.tasks.map(node => <section key={node.task_id} className={node.parent_id ? "child-task" : undefined}>

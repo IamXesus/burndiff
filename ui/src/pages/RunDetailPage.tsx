@@ -3,7 +3,7 @@ import { LiveDiagnostics } from "../components/LiveDiagnostics";
 import { type KeyboardEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Problems } from "../components/Problems";
 import { ContextXRay } from "../components/ContextXRay";
-import { WhatIf } from "../components/WhatIf";
+import { OutputAdvice, WhatIf } from "../components/WhatIf";
 import { type Trace, type TraceNode, useResource } from "../api";
 import { FindingsList } from "../components/FindingsList";
 import { Flamegraph, Icicle } from "../components/Flamegraph";
@@ -37,6 +37,7 @@ export function RunDetailPage({ runId, lang, target, local }: { runId: number; l
 function RunTrace({ trace, lang, target, local }: { trace: Trace; lang: Lang; target?: string; local?: boolean }) {
   const t = DASHBOARD[lang];
   const [view, setView] = useState<View>("waterfall");
+  const [initialCap, setInitialCap] = useState("");
   const [query, setQuery] = useState("");
   const [marker, setMarker] = useState<Mark | "">("");
   const all = useMemo(() => flatten(trace.root), [trace.root]);
@@ -136,7 +137,7 @@ function RunTrace({ trace, lang, target, local }: { trace: Trace; lang: Lang; ta
           <div className="trace-toolbar">
             <div className="segmented" role="group" aria-label={t.run}>
               {viewNames.map((id) => <button key={id} type="button" aria-pressed={view === id}
-                onClick={() => setView(id)}>{t[id]}</button>)}
+                onClick={() => { setInitialCap(""); setView(id); }}>{t[id]}</button>)}
             </div>
             {view === "waterfall" && <div className="trace-filters">
               <input type="search" aria-label={t.searchTrace} placeholder={t.searchTrace} value={query} onChange={(e) => setQuery(e.target.value)} />
@@ -151,9 +152,12 @@ function RunTrace({ trace, lang, target, local }: { trace: Trace; lang: Lang; ta
             {target && !initial && !selected && <p className="read-error" role="status">{lang === "ru"
               ? "Запись по ссылке не найдена. Выберите ход в трассировке."
               : "Linked entry not found. Select a turn in the Waterfall."}</p>}
+            {view === "waterfall" && !target && <OutputAdvice all={all} lang={lang} inspect={() => {
+              setInitialCap("2000"); setView("whatif");
+            }} />}
             {view === "waterfall" && <Problems items={trace.problems} lang={lang} jump={jump} />}
             {view === "xray" && <ContextXRay all={all} selected={node} lang={lang} select={setSelected} jump={jump} />}
-            {view === "whatif" && <WhatIf runIds={trace.run_ids} all={all} lang={lang} jump={jump} />}
+            {view === "whatif" && <WhatIf initialCap={initialCap} runIds={trace.run_ids} all={all} lang={lang} jump={jump} />}
             {view === "waterfall" && <TraceWaterfall rows={rows} selected={selected} maximum={maximum} forcedOpen={forcedOpen}
               lang={lang} onSelect={(item) => setSelected(item.id)}
               onToggle={(id) => setOpen((current) => { const next = new Set(current); if (!next.delete(id)) next.add(id); return next; })} />}

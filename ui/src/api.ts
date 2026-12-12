@@ -251,11 +251,15 @@ function validRead(url: string, value: unknown): boolean {
     record(value.unlinked) && list(value.trees) && value.trees.every(tree => list(tree?.issues) && record(tree.returns) &&
       list(tree.tasks) && tree.tasks.every((task: unknown) => record(task) && list(task.gitlab) && list(task.attempts) &&
         task.attempts.every(visit => list(visit?.invocations))));
-  if (value.problems !== undefined && (!list(value.problems) || !value.problems.every(item =>
+  const problems = (items: unknown) => list(items) && items.every(item =>
     Number.isInteger(item?.run_id) && Number.isInteger(item.turn_id) && Number.isInteger(item.session_id) &&
     Number.isInteger(item.number) && typeof item.target === "string" && /^(turn:\d+|op:\d+:\d+)$/.test(item.target) &&
     ["tool", "command", "provider", "cache", "estimate"].includes(item.kind) &&
-    (item.code == null || Number.isInteger(item.code)) && (item.tool == null || typeof item.tool === "string")))) return false;
+    (item.code == null || Number.isInteger(item.code)) && (item.tool == null || typeof item.tool === "string"));
+  if (value.problems !== undefined && !problems(value.problems)) return false;
+  if (value.problem_groups !== undefined && (!list(value.problem_groups) || !value.problem_groups.every(group =>
+    Number.isSafeInteger(group?.events) && Number.isSafeInteger(group.runs) && group.events >= group.runs &&
+    group.runs > 0 && problems(group.examples) && group.examples.length > 0))) return false;
   if (path === "/api/meta") return typeof value.has_runs === "boolean" && list(value.sources) && list(value.models);
   if (path === "/api/overview") return record(value.totals) && typeof value.totals.runs === "number" &&
     list(value.timeseries) && value.timeseries.every(record) && runs(value.top_runs) && runs(value.problem_runs) && record(value.waste_summary);
@@ -362,7 +366,10 @@ export interface Problem {
   reason?: string | null;
 }
 
+export type ProblemGroup = { events: number; runs: number; examples: Problem[] };
+
 export interface Overview {
+  problem_groups?: ProblemGroup[];
   problems?: Problem[];
   totals: UsageSummary & { runs: number };
   timeseries: (UsageSummary & { timestamp: string })[];

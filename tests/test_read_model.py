@@ -50,6 +50,22 @@ def _write(repo, run, index, instant, *, model="gpt-5.2", session="one"):
     )
 
 
+def test_overview_counts_every_event_beyond_highlights_once_per_run(tmp_path):
+    with closing(connect(tmp_path / "groups.db")) as conn:
+        repo = Repository(conn)
+        for index in range(12):
+            run = repo.upsert_run("proxy", f"group-{index}", "Fixture")["id"]
+            for session in ("one", "two"):
+                _write(repo, run, 1, None, session=session)
+        catalog = load_pricing()
+        read_model.sync_read_model(conn, catalog)
+        data = read_model.query_overview(conn, catalog, None, None, "all", False)
+        group = next(item for item in data["problem_groups"] if item["examples"][0]["kind"] == "cache")
+        assert len(data["problems"]) == 10
+        assert (group["events"], group["runs"]) == (24, 12)
+        assert len({item["run_id"] for item in group["examples"]}) == 3
+
+
 def test_v1_projection_is_rebuilt_with_problem_links(tmp_path):
     db = tmp_path / "upgrade.db"
     catalog = load_pricing()

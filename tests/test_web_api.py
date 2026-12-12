@@ -315,7 +315,8 @@ async def test_problems_link_to_safe_evidence_and_respect_filters(tmp_path):
     async with web_client(db) as client:
         overview = (await client.get("/api/overview")).json()["problems"]
         trace = (await client.get(f"/api/runs/{run}/trace")).json()
-        filtered = (await client.get("/api/overview?model=second")).json()["problems"]
+        scoped = (await client.get("/api/overview?model=second")).json()
+        filtered = scoped["problems"]
         metadata = (
             await client.get(
                 f"/api/turns/{overview[0]['turn_id']}/detail?previews=false"
@@ -329,6 +330,9 @@ async def test_problems_link_to_safe_evidence_and_respect_filters(tmp_path):
     assert unknown["code"] is None and unknown["tool"] is None
     assert cache["reason"] is None and cache["tokens"] == 50
     assert filtered == [unknown, cache]
+    assert scoped["problem_groups"] == [
+        {"events": 1, "runs": 1, "examples": [item]} for item in filtered
+    ]
     assert trace["problems"] == overview
     assert "private-" not in json.dumps(overview)
     turns = trace["root"]["children"][0]["children"][0]["children"]

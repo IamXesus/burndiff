@@ -5,8 +5,22 @@ import { DASHBOARD, type Lang } from "../i18n";
 import { simulate } from "../whatIf";
 import { Verification } from "./Verification";
 
-export function WhatIf({ runIds, all, lang, jump }: { runIds: number[]; all: TraceNode[]; lang: Lang; jump: (id: string) => void }) {
-  const [cap, setCap] = useState("");
+export function OutputAdvice({ all, lang, inspect }: { all: TraceNode[]; lang: Lang; inspect: () => void }) {
+  const result = useMemo(() => simulate(all, 2000, false), [all]);
+  const saved = result.baseline.total - result.forecast.total;
+  if (!saved || result.omitted) return null;
+  const ru = lang === "ru";
+  const percent = (saved / result.baseline.total).toLocaleString(lang, { style: "percent", maximumFractionDigits: 1 });
+  return <section className="output-advice">
+    <h2>{ru ? "Запрашивайте нужные строки вместо полного вывода" : "Request relevant lines instead of full output"}</h2>
+    <p>{ru ? `Ответов инструментов длиннее 2 000 токенов, которые можно оценить: ${result.changes.length}. При таком лимите расход за прогон мог быть на ${percent} ниже. Это прогноз, качество не проверяли.`
+      : `${result.changes.length} eligible tool results exceeded 2,000 tokens. A cap could reduce total run tokens by ${percent}. This is a forecast; quality was not tested.`}</p>
+    <button className="quiet-button" onClick={inspect}>{ru ? "Какие ответы сократятся?" : "Which results would change?"}</button>
+  </section>;
+}
+
+export function WhatIf({ runIds, all, lang, jump, initialCap }: { runIds: number[]; all: TraceNode[]; lang: Lang; jump: (id: string) => void; initialCap: string }) {
+  const [cap, setCap] = useState(initialCap);
   const [dedupe, setDedupe] = useState(false);
   const ru = lang === "ru";
   const t = DASHBOARD[lang];
@@ -30,6 +44,10 @@ export function WhatIf({ runIds, all, lang, jump }: { runIds: number[]; all: Tra
       <p role="status">{ru ? "Недостаточно данных о расходе." : "Not enough usage data."}</p> : <>
       <h2 role="status">{saved ? (ru ? `На ≈${fmtInt(saved, lang)} токенов входа меньше` : `≈${fmtInt(saved, lang)} fewer input tokens`)
         : ru ? "Расход не меняется" : "No change in usage"}</h2>
+      {dedupe && !changes.some(change => change.repeat) && <p>{ru
+        ? "Не нашли повторов с тем же файлом, аргументами и содержимым, пока первое чтение ещё было в контексте. Сам по себе повторный доступ к файлу не считается лишним."
+        : "No identical read with matching arguments and content was still in context. Reading a file twice is not enough to count it as redundant."}</p>}
+      {limit != null && !changes.length && <p>{ru ? "Нет успешных результатов выше лимита с известным размером и сроком хранения в контексте." : "No successful result with known size and context lifetime exceeded the cap."}</p>}
       <table><thead><tr><th>{ru ? "Расход" : "Usage"}</th><th>{ru ? "База" : "Baseline"}</th><th>{ru ? "Прогноз" : "Forecast"}</th></tr></thead>
         <tbody>
           <tr><th scope="row">{ru ? "Всего токенов" : "Total tokens"}</th><td>{fmtInt(baseline.total, lang)}</td><td>{fmtInt(forecast.total, lang)}</td></tr>

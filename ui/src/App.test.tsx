@@ -254,6 +254,39 @@ test("loads overview metadata and defers the run list until compare opens", asyn
   await waitFor(() => expect(api.mock.calls.map(([url]) => url)).toContain("/api/runs"));
 });
 
+test("tracks a grouped signal without mistaking missing follow-up data for zero failures", async () => {
+  const user = userEvent.setup();
+  const run = listed();
+  const initial = toOverview(run);
+  initial.problem_groups = [{ events: 3, runs: 1, examples: [
+    { kind: "command", code: 127, run_id: 1, session_id: 2, turn_id: 3, number: 2, target: "op:3:0" },
+  ] }];
+  const after = toOverview(run);
+  after.problem_groups = [];
+  after.totals.turns = 0;
+  const api = mockApi({ "/api/runs": [run], [`/api/overview?${FILTERS}`]: initial,
+    "/api/overview?period=24h&hide_noise=true": after });
+  const view = render(<App />);
+  await user.click(await screen.findByText("Show examples"));
+  expect(screen.getByRole("link", { name: /Run #1/ }).getAttribute("href")).toBe("#runs/1/op:3:0");
+  await user.click(screen.getByText("Suggested change"));
+  await user.click(screen.getByRole("button", { name: "Start experiment" }));
+  expect(screen.getByText(/Events per 100 turns: 75/)).toBeTruthy();
+  expect(api.mock.calls.some(([path]) => path.includes("period=24h"))).toBe(false);
+  view.unmount();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 86401000);
+  try {
+    const empty = render(<App />);
+    await screen.findByText(/Insufficient data for the latest/);
+    empty.unmount();
+    after.totals.turns = 20;
+    render(<App />);
+    await screen.findByText(/0 \/ 20/);
+    await user.click(screen.getByRole("button", { name: "Remove experiment" }));
+    expect(localStorage.getItem("burndiff-experiment-v1")).toBeNull();
+  } finally { clock.mockRestore(); }
+});
+
 test("toggles Dark/Light theme and EN/RU language and persists to localStorage", async () => {
   mockApi({ "/api/runs": [] });
   const user = userEvent.setup();

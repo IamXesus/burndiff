@@ -1,0 +1,48 @@
+.output-advice { padding: 16px; background: var(--accent-surface); line-height: 1.5; }
+.output-advice h2 { font-size: 16px; }
+.output-advice p { margin: 6px 0 10px; max-width: 76ch; }
+.output-advice button { min-height: 44px; }
+.improvements {
+  max-width: 1080px;
+  display: grid;
+  gap: 16px;
+  margin-bottom: 20px;
+  line-height: 1.55;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.improvements p { color: var(--text-secondary); max-width: 78ch; }
+.improvements h2 { font-size: 19px; line-height: 1.35; margin: 4px 0 6px; }
+.improvements small { font-size: 13px; color: var(--text-muted); }
+.signals article {
+  display: grid;
+  grid-template-columns: minmax(130px, 18%) minmax(0, 1fr);
+  gap: 20px;
+  padding: 22px 24px 12px;
+}
+.signals article + article, .signals > details { border-top: 1px solid var(--border); }
+.reach { color: var(--text-secondary); font-size: 14px; }
+.reach strong { display: block; font-size: 21px; font-variant-numeric: tabular-nums; color: var(--accent); }
+.improvements .actions { display: flex; flex-wrap: wrap; column-gap: 22px; margin-top: 6px; }
+.actions details[open] { flex-basis: 100%; padding-bottom: 10px; }
+.improvements summary, .advanced-report > summary, .improvements a {
+  cursor: pointer;
+  color: var(--accent);
+  padding-block: 11px;
+  font-weight: 600;
+  min-height: 44px;
+}
+.improvements summary:hover, .advanced-report > summary:hover { text-decoration: underline; }
+.actions a { display: block; width: fit-content; }
+.actions p + p, .tracking p { margin-block: 8px; }
+.signals > details > summary { padding-inline: 24px; }
+.tracking { padding: 20px; border-inline-start: 4px solid var(--accent); }
+.improvements .quiet-button { min-height: 44px; padding-inline: 14px; }
+.improvements aside { margin-top: 6px; }
+.improvements aside p { margin-top: 5px; }
+.advanced-report > summary { margin-bottom: 12px; border-top: 1px solid var(--border); }
+@media (max-width: 700px) {
+  .signals article { grid-template-columns: 1fr; gap: 6px; padding: 16px 16px 8px; }
+  .reach strong { display: inline; margin-inline-end: 6px; font-size: 17px; }
+  .signals > details > summary { padding-inline: 16px; }
+}

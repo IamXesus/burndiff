@@ -700,6 +700,7 @@ def _query(
     resolve = _price_resolver(catalog)
 
     highlights = []
+    groups = {}
     for entry in projections:
         run = entry.run
         if (hide_noise and (run.run_kind == "background" or entry.count == 1)) or (
@@ -764,6 +765,7 @@ def _query(
         }
         if waste:
             seen = set()
+            counted = set()
             for origin, paired, name, instant, item in entry.issues:
                 if source and source != origin and not (paired and source == "codex"):
                     continue
@@ -771,6 +773,16 @@ def _query(
                     continue
                 if cutoff and ((date := timestamp(instant)) is None or date < cutoff):
                     continue
+                key = (item["kind"], item.get("tool"), item.get("code"), item.get("reason"))
+                if key not in groups:
+                    groups[key] = {"events": 0, "runs": 0, "examples": []}
+                group = groups[key]
+                group["events"] += 1
+                if key not in counted:
+                    counted.add(key)
+                    group["runs"] += 1
+                    if len(group["examples"]) < 3:
+                        group["examples"].append(item)
                 if item["kind"] not in seen:
                     highlights.append(item)
                     seen.add(item["kind"])
@@ -832,6 +844,9 @@ def _query(
             savings.add_cost(None, turns=costs.unpriced_turns)
         summaries.append(summary)
     return summaries, {
+        "problem_groups": sorted(
+            groups.values(), key=lambda group: (-group["runs"], -group["events"])
+        ),
         "problems": sorted(highlights, key=problem_order)[:10],
         "totals": {
             **total.payload(),

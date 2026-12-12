@@ -1,5 +1,6 @@
 import { ReadError } from "../components/ReadError";
 import { Problems } from "../components/Problems";
+import { Improvements } from "../components/Improvements";
 import { useState } from "react";
 import { type Filters, type Overview, filterQuery, useResource } from "../api";
 import { TokenDonut } from "../components/TokenDonut";
@@ -24,8 +25,7 @@ export function OverviewPage({ filters, lang, emptyDatabase, onClear }: {
   return (
     <div className="screen">
       <header className="screen-heading">
-        <h1>{t.overview}</h1>
-        <p>{t.overviewIntro}</p>
+        <h1>{lang === "ru" ? "Что улучшить в работе агентов?" : "Where can your agents improve?"}</h1>
       </header>
       {result.status === "loading" && <p className="empty-note" role="status">{t.loading}</p>}
       {result.status === "error" && <ReadError error={result} lang={lang} area={t.overview} />}
@@ -37,7 +37,10 @@ export function OverviewPage({ filters, lang, emptyDatabase, onClear }: {
             {totals.runs === 0 && <div className="panel empty-note">
               {t.empty} <button type="button" onClick={onClear}>{t.clear}</button>
             </div>}
-            <Problems items={result.data.problems} lang={lang} />
+            {result.data.problem_groups ? <Improvements data={result.data} filters={filters} lang={lang} />
+              : <Problems items={result.data.problems} lang={lang} />}
+            <details className="advanced-report" open={!result.data.problem_groups}>
+            <summary>{lang === "ru" ? "Расширенная аналитика · расход, кэш и стоимость" : "Advanced analytics · usage, cache and cost"}</summary>
             <section className="kpi-grid" aria-label={t.overview}>
               <article className="panel kpi"><span>{t.totalTokens}</span><strong>{fmtTok(totals.total_tokens)}</strong><small>{fmtInt(totals.turns, lang)} {formatTurnsWord(totals.turns, lang)}</small></article>
               <article className="panel kpi"><span>{t.cacheHit}</span><strong className="text-green">{fmtPct(totals.cache_hit_percent)}</strong><small>{fmtTok(totals.cached_tokens)} {t.cached.toLowerCase()}</small></article>
@@ -79,6 +82,7 @@ export function OverviewPage({ filters, lang, emptyDatabase, onClear }: {
                 </dl>
               </section>
             </div>
+            </details>
           </>
         );
       })()}
