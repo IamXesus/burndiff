@@ -11,7 +11,8 @@ from burndiff.analysis.overview import period_cutoff, timestamp, workflow_groups
 from burndiff.analysis.quadratic import (
     TOOL_OUTPUTS,
     _archived,
-    _archived_lifetimes,
+    _cached_lifetimes,
+    _database_identity,
     run_turn_pairs,
 )
 from burndiff.ir.repo import Repository
@@ -156,8 +157,8 @@ def _records(conn, sessions):
 def _archive(repo, turns, boundaries):
     archive = defaultdict(list)
     if any(map(_archived, turns)):
-        for block in _archived_lifetimes(
-            repo, turns, boundaries, use_prefix=True, outputs_only=True
+        for block in _cached_lifetimes(
+            repo, _database_identity(repo.conn), turns, boundaries, archive_outputs=True
         ):
             archive[block.first_seen_turn].append(
                 {

@@ -481,6 +481,60 @@ async def test_tools_archive_history_copy_and_exact_replay(
 
 
 @pytest.mark.asyncio
+async def test_tools_reuses_only_unchanged_request_history(tmp_path, monkeypatch):
+    db = tmp_path / "tools-cache.db"
+    call = {"type": "function_call", "name": "read_file", "call_id": "one"}
+    result = {"type": "function_call_output", "call_id": "one", "output": "data"}
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("proxy", "proxy", "example")["id"]
+        requests = [
+            repo.store_blob({"input": history}) for history in ([call], [call, result])
+        ]
+        for index, blob in enumerate(requests):
+            turn = Turn(
+                Session(), index, "openai_responses", usage=Usage(), req_blob_id=blob
+            )
+            repo.write_turns(run, [turn])
+
+    reads = []
+    read_blob = Repository.read_blob
+
+    def observe(repo, blob):
+        reads.append(blob)
+        return read_blob(repo, blob)
+
+    monkeypatch.setattr(Repository, "read_blob", observe)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=web.create_app(db)), base_url="http://local"
+    ) as client:
+
+        async def profile():
+            response = (await client.get("/api/tools")).raise_for_status()
+            (item,) = response.json()["items"]
+            return item
+
+        first = await profile()
+        assert first["errors"] == 0 and first["matched_results"] == 1
+        assert await profile() == first
+        assert reads == requests
+        with closing(connect(db)) as conn, conn:
+            conn.execute("UPDATE turns SET req_blob_id=NULL WHERE turn_index=1")
+            conn.execute("DELETE FROM blobs WHERE id=?", (requests[1],))
+            replacement = Repository(conn).store_blob(
+                {"input": [call, dict(result, is_error=True)]}
+            )
+            assert replacement == requests[1]
+            conn.execute(
+                "UPDATE turns SET req_blob_id=? WHERE turn_index=1", (replacement,)
+            )
+        updated = await profile()
+        assert updated["calls"] == updated["errors"] == updated["known_outcomes"] == 1
+        assert updated["examples"][0]["target"] == first["examples"][0]["target"]
+        assert reads == requests * 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("finished", [False, True])
 async def test_tools_distinguish_retries_with_identical_arguments(tmp_path, finished):
     db = tmp_path / "retries.db"
@@ -625,7 +679,10 @@ async def test_hide_noise_filters_background_and_single_turn_runs(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_overview_prefix_and_cache_match_full_replay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dynamic_metadata", [False, True])
+async def test_overview_prefix_and_cache_match_full_replay(
+    tmp_path, monkeypatch, dynamic_metadata
+):
     db = tmp_path / "replay.db"
     pricing = tmp_path / "pricing.json"
     monkeypatch.setenv("BURNDIFF_PRICING_PATH", str(pricing))
@@ -692,6 +749,8 @@ async def test_overview_prefix_and_cache_match_full_replay(tmp_path, monkeypatch
                 ]
             )
             request = {"input": entries, "instructions": "Investigate", "tools": tools}
+            if dynamic_metadata:
+                request.update(metadata={"turn": i}, extra=i // 2)
             repo.write_turns(
                 run_id,
                 [

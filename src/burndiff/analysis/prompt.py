@@ -57,7 +57,8 @@ class PromptState:
 class PromptPrefix:
     head: memoryview
     suffix: bytes
-    empty: bool
+    history_start: int
+    context: str
 
     @classmethod
     def from_request(
@@ -79,8 +80,40 @@ class PromptPrefix:
             and data.endswith(suffix)
             and data[len(header) : end] == content_text(history)[1:-1].encode()
         ):
-            return cls(memoryview(data)[:end], suffix, not history)
+            context = content_text(
+                [request.get("tools"), request.get(_SYSTEM_KEYS.get(provider, ""))]
+            )
+            return cls(memoryview(data)[:end], suffix, len(header), context)
         return None
+
+    def _extend_envelope(self, provider: str, data: bytes) -> dict | None:
+        """Verify a changed envelope against the canonical request minus old messages."""
+        key = MESSAGE_KEYS[provider]
+        marker = f'"{key}":['.encode()
+        position = data.find(marker)
+        start = position + len(marker)
+        history = self.head[self.history_start :]
+        if position < 0 or not data.startswith(history, start):
+            return None
+        end = start + len(history)
+        if history and data[end : end + 1] != b"]":
+            if data[end : end + 1] != b"," or data[end + 1 : end + 2] == b"]":
+                return None
+            end += 1
+        fragment = data[:start] + data[end:]
+        try:
+            request = json.loads(fragment)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(request, dict):
+            return None
+        prefix = self.from_request(provider, request, fragment)
+        if not prefix or prefix.history_start != start or prefix.context != self.context:
+            return None
+        self.history_start = start
+        self.suffix = prefix.suffix
+        self.head = memoryview(data)[: -len(self.suffix)]
+        return {key: request[key]}
 
     def extend(self, provider: str, data: bytes) -> dict | None:
         end = len(data) - len(self.suffix)
@@ -88,10 +121,10 @@ class PromptPrefix:
         if end < start or not (
             data.startswith(self.head) and data.endswith(self.suffix)
         ):
-            return None
+            return self._extend_envelope(provider, data)
         if end == start:
             return {MESSAGE_KEYS[provider]: []}
-        if not self.empty:
+        if start != self.history_start:
             if data[start : start + 1] != b",":
                 return None
             start += 1
@@ -102,7 +135,6 @@ class PromptPrefix:
         if not tail:
             return None
         self.head = memoryview(data)[:end]
-        self.empty = False
         return {MESSAGE_KEYS[provider]: tail}
 
 

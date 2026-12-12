@@ -533,12 +533,35 @@ def _stored_block_watermark(conn: sqlite3.Connection, turns: list[dict]) -> tupl
 
 
 def _cached_lifetimes(
-    repo: Repository, db_identity: tuple, turns: list[dict], boundaries: list[int]
+    repo: Repository,
+    db_identity: tuple,
+    turns: list[dict],
+    boundaries: list[int],
+    *,
+    archive_outputs: bool = False,
 ) -> list[BlockBurn]:
+    def compute():
+        if archive_outputs:
+            return _archived_lifetimes(
+                repo, turns, boundaries, use_prefix=True, outputs_only=True
+            )
+        return _lifetimes(repo, turns, boundaries)
+
     # A connection's ID can be reused after it closes. Keep transient databases
     # out of the process-wide cache.
     if len(db_identity) == 1:
-        return _lifetimes(repo, turns, boundaries)
+        return compute()
+    if archive_outputs:
+        ids = [turn["req_blob_id"] for turn in turns if _archived(turn)]
+        watermark = tuple(
+            tuple(row)
+            for row in repo.conn.execute(
+                "SELECT id, sha256 FROM blobs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                (json.dumps(ids),),
+            )
+        )
+    else:
+        watermark = _stored_block_watermark(repo.conn, turns)
     fingerprint = tuple(
         (
             turn["id"],
@@ -555,7 +578,8 @@ def _cached_lifetimes(
         db_identity,
         turns[0]["session_id"],
         fingerprint,
-        _stored_block_watermark(repo.conn, turns),
+        archive_outputs,
+        watermark,
         tuple(boundaries),
     )
     with _lifetime_lock:
@@ -569,7 +593,7 @@ def _cached_lifetimes(
 
     if owner:
         try:
-            raw = tuple(_lifetimes(repo, turns, boundaries))
+            raw = tuple(compute())
         except BaseException as error:
             flight.set_exception(error)
             raise
