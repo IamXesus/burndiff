@@ -103,6 +103,13 @@ export function runOptionLabel(run: Run): string {
   return parts.join(" · ");
 }
 
+export function sessionLabel(run: Pick<Run, "id" | "label"> & { sources: string[] }, lang: Lang): string {
+  const label = run.label.trim();
+  if (label && !/^(?:thread:|bg:|kandev:|watch:|rollout-|default$|unknown$|[a-f\d-]{32,}$)|\.jsonl$/i.test(label)) return label;
+  const source = run.sources.join(" + ");
+  return `${source ? `${source} · ` : ""}${lang === "ru" ? "Прогон" : "Run"} #${run.id}`;
+}
+
 export interface FlameStageItem {
   key: string;
   tokens: number;

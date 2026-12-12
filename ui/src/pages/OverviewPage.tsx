@@ -5,7 +5,7 @@ import { useState } from "react";
 import { type Filters, type Overview, filterQuery, useResource } from "../api";
 import { TokenDonut } from "../components/TokenDonut";
 import { TrendChart } from "../components/TrendChart";
-import { fmtInt, fmtPct, fmtTok, fmtUsd } from "../format";
+import { fmtInt, fmtPct, fmtTok, fmtUsd, sessionLabel } from "../format";
 import { COPY, DASHBOARD, type Lang, formatTurnsWord } from "../i18n";
 
 export function OverviewPage({ filters, lang, emptyDatabase, onClear }: {
@@ -23,9 +23,13 @@ export function OverviewPage({ filters, lang, emptyDatabase, onClear }: {
     </section></div>;
   }
   return (
-    <div className="screen">
+    <div className="screen" onKeyDown={event => {
+      if (event.key !== "Escape") return;
+      const details = (event.target as HTMLElement).closest("details[open]");
+      if (details instanceof HTMLDetailsElement) { details.open = false; details.querySelector("summary")?.focus(); }
+    }}>
       <header className="screen-heading">
-        <h1>{lang === "ru" ? "Что улучшить в работе агентов?" : "Where can your agents improve?"}</h1>
+        <h1>{lang === "ru" ? "Что повторяется в прогонах?" : "What patterns stand out?"}</h1>
       </header>
       {result.status === "loading" && <p className="empty-note" role="status">{t.loading}</p>}
       {result.status === "error" && <ReadError error={result} lang={lang} area={t.overview} />}
@@ -37,7 +41,7 @@ export function OverviewPage({ filters, lang, emptyDatabase, onClear }: {
             {totals.runs === 0 && <div className="panel empty-note">
               {t.empty} <button type="button" onClick={onClear}>{t.clear}</button>
             </div>}
-            {result.data.problem_groups ? <Improvements data={result.data} filters={filters} lang={lang} />
+            {result.data.problem_groups ? <Improvements data={result.data} lang={lang} />
               : <Problems items={result.data.problems} lang={lang} />}
             <details className="advanced-report" open={!result.data.problem_groups}>
             <summary>{lang === "ru" ? "Расширенная аналитика · расход, кэш и стоимость" : "Advanced analytics · usage, cache and cost"}</summary>
@@ -65,7 +69,7 @@ export function OverviewPage({ filters, lang, emptyDatabase, onClear }: {
                       <thead><tr><th scope="col">{t.run}</th><th scope="col">{t.busts}</th>
                         <th scope="col">{t.waste}</th><th scope="col">{t.spend}</th></tr></thead>
                       <tbody>{top.map((run) => (
-                        <tr key={run.id}><th scope="row"><a href={`#runs/${run.id}`}>{run.label}</a></th>
+                        <tr key={run.id}><th scope="row"><a href={`#runs/${run.id}`}>{sessionLabel(run, lang)}</a></th>
                           <td>{fmtInt(run.cache_busts_count, lang)}</td><td>{fmtTok(run.waste_tokens)}</td>
                           <td>{fmtUsd(run.cost_usd)} {run.cost_partial && <span className="badge amber">{t.partial}</span>}</td></tr>
                       ))}</tbody>

@@ -100,6 +100,12 @@ async def test_ingest_auth_stream_limit_and_scrubbing(tmp_path, caplog):
         )
         assert invalid.status_code == 422
         assert secret not in invalid.text
+        unsafe = dict(batch["turns"][0], meta={"config_v1": {"client": secret, "project": "/private/path"}})
+        invalid = await client.post(
+            "/api/ingest", headers=AUTH, json={**batch, "turns": [unsafe]}
+        )
+        assert invalid.status_code == 422
+        assert secret not in invalid.text and "/private/path" not in invalid.text
 
         async def chunks():
             yield encoded

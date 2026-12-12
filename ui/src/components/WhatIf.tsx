@@ -19,7 +19,7 @@ export function OutputAdvice({ all, lang, inspect }: { all: TraceNode[]; lang: L
   </section>;
 }
 
-export function WhatIf({ runIds, all, lang, jump, initialCap }: { runIds: number[]; all: TraceNode[]; lang: Lang; jump: (id: string) => void; initialCap: string }) {
+export function WhatIf({ runIds, all, lang, jump, initialCap }: { runIds?: number[]; all: TraceNode[]; lang: Lang; jump: (id: string) => void; initialCap: string }) {
   const [cap, setCap] = useState(initialCap);
   const [dedupe, setDedupe] = useState(false);
   const ru = lang === "ru";
@@ -44,6 +44,9 @@ export function WhatIf({ runIds, all, lang, jump, initialCap }: { runIds: number
       <p role="status">{ru ? "Недостаточно данных о расходе." : "Not enough usage data."}</p> : <>
       <h2 role="status">{saved ? (ru ? `На ≈${fmtInt(saved, lang)} токенов входа меньше` : `≈${fmtInt(saved, lang)} fewer input tokens`)
         : ru ? "Расход не меняется" : "No change in usage"}</h2>
+      {!dedupe && limit == null && <p>{ru ? "Правила не выбраны. Задайте лимит или уберите повторы." : "No rule selected. Set a cap or remove duplicate reads."}</p>}
+      {!saved && changes.length > 0 && <p>{ru ? "Блоки сократились, но на учтённых ходах после округления нет сокращения обычного или кэшированного входа."
+        : "Blocks shrink, but included turns save no regular or cached input after rounding."}</p>}
       {dedupe && !changes.some(change => change.repeat) && <p>{ru
         ? "Не нашли повторов с тем же файлом, аргументами и содержимым, пока первое чтение ещё было в контексте. Сам по себе повторный доступ к файлу не считается лишним."
         : "No identical read with matching arguments and content was still in context. Reading a file twice is not enough to count it as redundant."}</p>}
@@ -68,7 +71,7 @@ export function WhatIf({ runIds, all, lang, jump, initialCap }: { runIds: number
       <p>{ru ? "Каждый ход учитывает активные блоки до сжатия в своей сессии. Долю сокращения считаем от большей из двух величин: записанного входа и суммы блоков. Обычный и кэшированный вход сокращаем пропорционально. Запись в кэш, ответ модели и тариф хода не меняем."
         : "Each turn counts live blocks within its session until compaction. Reductions use the larger of recorded input and reconstructed blocks. Regular and cached input shrink proportionally. Cache writes, model output and the original price tier stay fixed."}</p>
     </details>
-    {!invalid && changes.length > 0 && <><Verification runIds={runIds} result={result} cap={limit} dedupe={dedupe} lang={lang} />
+    {!invalid && changes.length > 0 && <>{runIds && <Verification runIds={runIds} result={result} cap={limit} dedupe={dedupe} lang={lang} />}
       <h2>{ru ? "Изменённые результаты · прямые токены" : "Affected results · direct tokens"}</h2>
       {changes.map(({ op, turn, removed, repeat }) => <div key={op.id} className="scenario-source">
         <button type="button" className="quiet-button" onClick={() => jump(op.id)}>

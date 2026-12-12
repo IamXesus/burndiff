@@ -3,7 +3,8 @@ import { COPY, DASHBOARD, type Lang, type Theme } from "../i18n";
 
 interface Props {
   local?: boolean;
-  page: "overview" | "runs" | "compare" | "detail" | "legacy" | "outcomes";
+  hasOutcomes: boolean;
+  page: "overview" | "runs" | "tools" | "contextView" | "compare" | "cohorts" | "detail" | "legacy" | "outcomes";
   filters: Filters;
   onFilters: (next: Filters) => void;
   sources: string[];
@@ -14,10 +15,10 @@ interface Props {
   onTheme: () => void;
 }
 
-export function Sidebar({ local, page, filters, onFilters, sources, models, lang, theme, onLang, onTheme }: Props) {
+export function Sidebar({ local, hasOutcomes, page, filters, onFilters, sources, models, lang, theme, onLang, onTheme }: Props) {
   const t = DASHBOARD[lang];
-  const active = page === "detail" || page === "legacy" ? "runs" : page;
-  const nav = [["overview", "▦"], ["runs", "≡"], ["compare", "⇄"], ["outcomes", "↳"]] as const;
+  const active = page === "detail" || page === "legacy" ? "runs" : page === "cohorts" ? "compare" : page;
+  const nav = [["overview", "▦"], ["runs", "≡"], ["tools", "⌘"], ["contextView", "▤"], ["compare", "⇄"], ["outcomes", "↳"]] as const;
   const periods = [
     ["all", t.allTime], ["24h", t.hour24], ["7d", t.day7], ["30d", t.day30],
   ] as const;
@@ -28,14 +29,14 @@ export function Sidebar({ local, page, filters, onFilters, sources, models, lang
         burndiff
       </a>
       <nav className="side-nav" aria-label={COPY[lang].mainNav}>
-        {nav.map(([key, icon]) => (
-          <a key={key} href={`#${key}`} aria-current={active === key ? "page" : undefined}>
+        {nav.map(([key, icon]) => (key !== "outcomes" || hasOutcomes) && (
+          <a key={key} href={key === "contextView" ? "#context" : `#${key}`} aria-current={active === key ? "page" : undefined}>
             <span aria-hidden="true">{icon}</span>{t[key]}
           </a>
         ))}
         {local && <a href="/?local=storage"><span aria-hidden="true">▤</span>{lang === "ru" ? "Хранилище" : "Storage"}</a>}
       </nav>
-      {page !== "outcomes" && <section className="side-filters" aria-label={t.filters}>
+      {["overview", "runs", "tools", "compare"].includes(page) && <section className="side-filters" aria-label={t.filters}>
         <h2>{t.filters}</h2>
         <div className="side-field">
           <label htmlFor="filter-source">{t.source}</label>

@@ -1,66 +1,153 @@
-import type { TraceNode } from "../api";
+import { useRef, useState, type KeyboardEvent } from "react";
+import { type ContextBlock, type TraceNode, type TurnContext, useResource } from "../api";
 import { fmtInt } from "../format";
-import { DASHBOARD, type Lang } from "../i18n";
+import { bustReasonLabel, DASHBOARD, type Lang } from "../i18n";
+import { ReadError } from "./ReadError";
 
-type Category = NonNullable<TraceNode["category"]>;
+type Props = { runId: number; turnId: number; lang: Lang; replay?: () => void };
 
-export function ContextXRay({ all, selected, lang, select, jump }: {
-  all: TraceNode[]; selected: TraceNode | null; lang: Lang;
-  select: (id: string) => void; jump: (id: string) => void;
+export function ReplayContext(props: Props) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  return <div className="replay-context" onKeyDown={event => {
+    if (open && event.key === "Escape") {
+      event.stopPropagation();
+      setOpen(false);
+      trigger.current?.focus();
+    }
+  }}>
+    <button className="quiet-button" type="button" aria-expanded={open} ref={trigger} onClick={() => setOpen(!open)}>
+      {open ? "−" : "+"} {DASHBOARD[props.lang].xray}
+    </button>
+    {open && <ContextRead {...props} replay={() => { setOpen(false); props.replay?.(); }} />}
+  </div>;
+}
+
+export function ContextXRay({ runId, all, selected, lang, select, replay }: Omit<Props, "turnId"> & {
+  all: TraceNode[]; selected: TraceNode | null; select: (id: string) => void;
 }) {
   const t = DASHBOARD[lang];
-  const ru = lang === "ru";
-  const labels: Record<Category, string> = {
-    instructions: ru ? "Инструкции" : "Instructions", skills: ru ? "Навыки" : "Skills",
-    messages: ru ? "Сообщения" : "Messages", results: t.tool_result,
-    tool_call: t.tool_call, tool_schema: t.tool_schema, thinking: t.thinking, image: t.image,
-    other: ru ? "Прочее" : "Other",
-  };
   const turns = all.filter(item => item.type === "turn");
   const turn = turns.find(item => item.turn_id === selected?.turn_id) ?? turns[0];
-  if (!turn || turn.turn_index == null || turn.session_id == null) return <p className="empty-note">{t.noPayload}</p>;
-  const index = turn.turn_index;
-  const session = turns.filter(item => item.session_id === turn.session_id);
-  const boundaries = session.filter(item => item.is_compaction).sort((left, right) => left.turn_index! - right.turn_index!);
-  const start = boundaries.filter(item => item.turn_index! <= index).at(-1)?.turn_index ?? 0;
-  const groups = new Map<Category, { tokens: number; entries: { op: TraceNode; first: number }[] }>();
-  let observed = 0;
-  for (const origin of session) {
-    const first = origin.turn_index!;
-    if (first < start || first > index) continue;
-    for (const op of origin.children) {
-      if (!op.category || op.last_seen_turn == null || op.last_seen_turn < index) continue;
-      const group = groups.get(op.category) ?? { tokens: 0, entries: [] };
-      group.entries.push({ op, first });
-      group.tokens += op.direct_tokens ?? 0;
-      observed += op.direct_tokens ?? 0;
-      groups.set(op.category, group);
-    }
-  }
-  const input = turn.input_tokens;
-  const next = boundaries.find(item => item.turn_index! > index)?.turn_index;
-  return <section className="xray">
+  if (turn?.turn_id == null) return <p className="empty-note">{t.noPayload}</p>;
+  return <div className="xray">
     <label>{t.turn} <select value={turn.id} onChange={event => select(event.target.value)}>
       {turns.map(item => <option key={item.id} value={item.id}>{t.session} {item.session_id} · {t.turn} {item.label}{item.is_compaction ? ` · ${t.compaction}` : ""}</option>)}
     </select></label>
-    <p>{ru ? "Оценка по записанным блокам. Повторное использование не означает потери." : "Estimated from recorded blocks. Reuse does not imply waste."}</p>
-    <dl className="trace-values">
-      <div><dt>{t.input}</dt><dd>{fmtInt(input, lang)}</dd></div>
-      <div><dt>{ru ? "Реконструировано" : "Reconstructed"}</dt><dd>≈{fmtInt(observed, lang)}</dd></div>
-      <div><dt>{ru ? "Не атрибутировано" : "Unattributed"}</dt><dd>{input == null || observed > input ? t.noRecorded : fmtInt(input - observed, lang)}</dd></div>
+    <ContextRead key={turn.id} runId={runId} turnId={turn.turn_id} lang={lang} replay={replay} />
+  </div>;
+}
+
+export function ContextRead(props: Props) {
+  const result = useResource<TurnContext>(`/api/runs/${props.runId}/context?turn_id=${props.turnId}`);
+  const t = DASHBOARD[props.lang];
+  if (result.status === "loading") return <p role="status">{t.loading}</p>;
+  if (result.status === "error") return <ReadError error={result} area={t.xray} lang={props.lang} />;
+  return <Composition {...props} data={result.data} />;
+}
+
+function closeDetail(event: KeyboardEvent) {
+  if (event.key !== "Escape") return;
+  const detail = (event.target as HTMLElement).closest("details[open]");
+  if (detail instanceof HTMLDetailsElement) {
+    event.stopPropagation();
+    detail.open = false;
+    detail.querySelector("summary")?.focus();
+  }
+}
+
+function Composition({ data, lang, runId, replay }: Props & { data: TurnContext }) {
+  const t = DASHBOARD[lang];
+  const ru = lang === "ru";
+  const { previous, input_tokens: input, cache, blocks } = data;
+  const labels = {
+    instructions: ru ? "Инструкции" : "Instructions", skills: ru ? "Навыки" : "Skills",
+    messages: ru ? "Сообщения" : "Messages", results: ru ? "Результаты инструментов" : "Tool results",
+    tool_call: t.tool_call, tool_schema: t.tool_schema, thinking: t.thinking, image: t.image,
+    other: ru ? "Прочее" : "Other",
+  };
+  const change = ru ? { added: "Добавлен", retained: "Остался", removed: "Убран" }
+    : { added: "Added", retained: "Retained", removed: "Removed" };
+  const number = (value: number | null) => fmtInt(value, lang);
+  const delta = input != null && previous?.input_tokens != null ? input - previous.input_tokens : null;
+  const compare = previous && previous.source !== "unavailable" && data.source !== "unavailable";
+  const active = blocks.filter(block => block.change !== "removed");
+  const measured = active.filter(block => block.direct_tokens != null);
+  const known = measured.reduce((total, block) => total + block.direct_tokens!, 0);
+  const groups = new Map<ContextBlock["category"], ContextBlock[]>();
+  for (const block of compare ? blocks : active) {
+    const entries = groups.get(block.category) ?? [];
+    entries.push(block);
+    groups.set(block.category, entries);
+  }
+  return <section className="context-view" aria-label={t.xray} onKeyDown={closeDetail}>
+    <p><strong>{data.source === "archive" ? (ru ? "Архив запроса" : "Archived request")
+      : data.source === "reconstruction" ? (ru ? "Реконструкция по импорту" : "Reconstructed from import")
+      : (ru ? "Состав запроса недоступен" : "Request composition unavailable")}</strong> · {ru
+      ? "Размеры блоков оценочные. Повторная передача не означает потери."
+      : "Block sizes are estimates. Reuse does not imply waste."}</p>
+    <dl className="context-stats">
+      <div><dt>{t.input}{data.usage_source === "estimated" && (ru ? " (оценка)" : " (estimate)")}</dt><dd>{number(input)}</dd></div>
+      <div><dt>{ru ? "Изменение входа" : "Input change"}</dt><dd>{delta != null && delta > 0 && "+"}{number(delta)}</dd></div>
+      <div><dt>{ru ? "По блокам" : "Sized blocks"}</dt><dd>{measured.length ? `≈${number(known)}` : "—"}</dd></div>
+      <div><dt>{ru ? "Не учтено" : "Unattributed"}</dt><dd>{input == null || known > input ? "—" : number(input - known)}</dd></div>
     </dl>
-    {input != null && observed > input && <p>{ru ? "Оценка выше входа. Точное покрытие неизвестно." : "Estimate exceeds input. Exact coverage is unknown."}</p>}
-    <p>{t.compaction}: {boundaries.length ? boundaries.map(item => <button className="quiet-button" type="button" key={item.id}
-      onClick={() => select(item.id)}>{t.turn} {item.label}</button>) : (ru ? "нет отметок" : "none recorded")}</p>
-    <h2>{ru ? "Вклад по категориям · токены" : "Contribution by category · tokens"}</h2>
-    {!groups.size && <p>{t.noPayload}</p>}
-    {[...groups].sort((left, right) => right[1].tokens - left[1].tokens).map(([category, group]) => (
-      <details key={category} className={category === "instructions" || category === "skills" ? "attributed" : ""}>
-        <summary>{labels[category]} · {fmtInt(group.tokens, lang)}</summary>
-        {group.entries.map(({ op, first }) => <button type="button" className="quiet-button" key={op.id} onClick={() => jump(op.id)}>
-          {t.turn} {first + 1}–{Math.min(op.last_seen_turn! + 1, next ?? Infinity)} · {fmtInt(op.direct_tokens, lang)} {t.tokens} → {t.waterfall}
-        </button>)}
-      </details>
-    ))}
+    {previous ? <p>{ru ? "Предыдущий ход сессии" : "Previous turn in session"}: {" "}
+      <a href={`#runs/${runId}/turn:${previous.id}`} onClick={replay}>{t.turn} {previous.number}</a> ({previous.usage_source === "estimated" && "≈"}{number(previous.input_tokens)})
+      {" → "}{t.turn} {data.number} ({number(input)})</p> : <p>{ru ? "Первый записанный ход сессии." : "First recorded turn in this session."}</p>}
+    {data.compactions.length > 0 && <p>{t.compaction}: {data.compactions.map(turn => turn.id === data.id
+      ? <strong key={turn.id}>{t.turn} {turn.number} · {ru ? "начало нового интервала" : "new interval"} </strong>
+      : <a key={turn.id} href={`#runs/${runId}/turn:${turn.id}`} onClick={replay}>{t.turn} {turn.number}</a>)}</p>}
+    {input != null && known > input && <p>{ru ? "Оценка выше входа. Остаток неизвестен." : "Estimate exceeds input. Remainder unknown."}</p>}
+    {active.length !== measured.length && <p>{ru ? "Блоки без размера не входят в сумму" : "Unsized blocks excluded"}: {active.length - measured.length}</p>}
+    <h3>{ru ? "Кэш · токены" : "Cache · tokens"}</h3>
+    <p>{ru ? "Чтение" : "Read"}: {previous && `${number(cache.previous_read)} → `}{number(cache.read)} · {ru ? "Запись" : "Write"}: {previous && `${number(cache.previous_write)} → `}{number(cache.write)}</p>
+    <p>{cache.confirmed ? <strong>{ru ? "Подтверждённая потеря" : "Confirmed loss"}: {number(cache.lost)}</strong>
+      : cache.read == null ? (ru ? "Нет измерений кэша" : "Cache not measured") : (ru ? "Потеря не подтверждена" : "No confirmed loss")}
+      {cache.reason ? ` · ${bustReasonLabel(cache.reason, lang)}` : cache.confirmed && (ru ? " · Причина неизвестна" : " · Cause unknown")}
+      {cache.section && <> · {ru ? "Изменён раздел" : "Changed section"}: <code>{cache.section}</code></>}</p>
+    {cache.confirmed && cache.previous_read != null && cache.previous_write != null && <p>{ru ? "Чтение и запись на прошлом ходе → чтение сейчас" : "Previous read + write → current read"}: {number(cache.previous_read + cache.previous_write)} → {number(cache.read)}</p>}
+    <h3>{ru ? "Состав · токены" : "Composition · tokens"}</h3>
+    {!active.length && <p>{ru ? "Блоки входа не найдены." : "No input blocks recorded."}</p>}
+    {!active.some(block => block.category === "tool_schema") && <p>{ru ? "Схемы не записаны. Это не значит, что инструменты не использовались."
+      : "No schemas recorded. This does not mean tools were unused."}</p>}
+    {groups.size > 0 && <p>{ru ? "Указаны первый и последний ход блока. Без ID совпадения оценочные. Повторы — токены повторных передач за этот интервал, а не новые вызовы."
+      : "Ranges show first and last turns. Matches without IDs are estimates. Repeats are tokens sent again in that interval, not new calls."}</p>}
+    {[...groups].map(([category, entries]) => {
+      const live = entries.filter(block => block.change !== "removed");
+      const total = live.some(block => block.direct_tokens == null) ? null : live.reduce((sum, block) => sum + block.direct_tokens!, 0);
+      const added = live.filter(block => block.change === "added").length;
+      const changed = entries.filter(block => block.change !== "retained");
+      const difference = changed.some(block => block.direct_tokens == null) ? null : changed.reduce((sum, block) =>
+        sum + (block.change === "added" ? 1 : -1) * block.direct_tokens!, 0);
+      return <details key={category}>
+        <summary><strong>{labels[category]} · {number(total)}</strong>{compare && <span>Δ {difference != null && difference > 0 && "+"}{number(difference)} · {ru ? "Блоки" : "Blocks"}: +{added} / −{entries.length - live.length}</span>}</summary>
+        {entries.map(block => <div key={block.target} className="context-block">
+          <a href={`#runs/${runId}/${block.target}`} onClick={replay}>{t.turn} {block.first}–{block.last} · {block.tool && `${block.tool} · `}{t.replay} #{Number(block.target.split(":")[2]) + 1}</a>
+          {compare && <span>{change[block.change]}</span>}
+          <span>{ru ? "Размер" : "Direct"}: {number(block.direct_tokens)}</span>
+          <span>{ru ? "Повторы" : "Repeats"}: {number(block.repeat_tokens)}</span>
+        </div>)}
+      </details>;
+    })}
+    <CapSimulation blocks={active} lang={lang} />
   </section>;
+}
+
+function CapSimulation({ blocks, lang }: { blocks: ContextBlock[]; lang: Lang }) {
+  const [cap, setCap] = useState("2000");
+  const limit = Number(cap);
+  const ru = lang === "ru";
+  const eligible = blocks.filter(block => block.can_cap && block.direct_tokens != null);
+  const reduction = eligible.reduce((sum, block) => sum + Math.max(0, block.direct_tokens! - limit), 0);
+  return <details>
+    <summary>{ru ? "Симуляция: ограничить результаты на этом ходе" : "Simulate a result cap for this turn"}</summary>
+    <div className="scenario-controls"><label>{ru ? "Токенов на результат" : "Tokens per result"}
+      <input type="number" min="0" step="1" value={cap} onChange={event => setCap(event.target.value)} /></label></div>
+    <p role="status">{!cap || !Number.isSafeInteger(limit) || limit < 0 ? (ru ? "Введите целое число от нуля." : "Enter a nonnegative integer.")
+      : !eligible.length ? (ru ? "Нет успешных результатов с известным размером для оценки." : "No successful results with a known size to simulate.")
+      : !reduction ? (ru ? "Без изменений: все учтённые результаты укладываются в лимит." : "No change: all eligible results fit the cap.")
+      : ru ? `Блоки на этом ходе стали бы короче примерно на ${fmtInt(reduction, lang)} токенов.` : `Blocks on this turn would shrink by about ${fmtInt(reduction, lang)} tokens.`}</p>
+    <p>{ru ? "Локальная оценка, не экономия по счёту. Модель не запускается." : "Local estimate, not billed savings. No model is called."}</p>
+  </details>;
 }

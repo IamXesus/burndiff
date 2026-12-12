@@ -1,6 +1,9 @@
 """Finding presentation and the combined, deduplicated savings."""
 
+from collections import Counter
+
 from .detectors import (
+    LARGE_OUTPUT,
     FindingImpact,
     file_reread,
     schema_tax,
@@ -72,7 +75,7 @@ def _savings_payload(saved_tokens: int, costs: CostAccumulator) -> dict:
 
 def _findings(
     burn: RunBurn,
-    waste_blocks: set[int] | None = None,
+    evidence: dict[int, list[dict]] | None = None,
     *,
     total_costs: CostAccumulator | None = None,
     saved_by_block: dict[int, int] | None = None,
@@ -95,6 +98,8 @@ def _findings(
                 "saved_tokens": item.saved_tokens,
                 "saved_cost_usd": item.saved_cost_usd,
                 "direct_tokens": item.direct_tokens,
+                "large_direct": item.direct_tokens >= LARGE_OUTPUT,
+                "high_share": item.high_share,
                 "turns": item.turns,
                 "first_seen_turn": item.first_seen_turn,
                 "last_seen_turn": item.last_seen_turn,
@@ -107,6 +112,8 @@ def _findings(
             {
                 "target_path": item.target_path,
                 "count": item.count,
+                "exact_count": len(item.saved_blocks),
+                "reasons": dict(Counter(item.reasons.values())),
                 "post_compaction": item.post_compaction,
                 "cross_subagent": item.cross_subagent,
                 **_impact_payload(item),
@@ -116,7 +123,9 @@ def _findings(
         "thrashing_loop": [
             {
                 "tool_name": item.tool_name,
-                "count": len(item.calls),
+                "count": len(item.saved_blocks),
+                "duplicate_count": len(item.saved_blocks),
+                "streak_length": len(item.calls),
                 "repeated_args": item.repeated_args,
                 **_impact_payload(item),
             }
@@ -159,8 +168,62 @@ def _findings(
             block.name,
         ),
     )
-    if waste_blocks is not None:
-        waste_blocks.update(key for key, tokens in savings.items() if tokens)
+    if evidence is not None:
+
+        def record(block, kind, reason, saved_tokens=0, **details):
+            evidence.setdefault(id(block), []).append(
+                dict(
+                    kind=kind,
+                    reason=reason,
+                    tokens=block.quadratic_tokens,
+                    direct_tokens=block.direct_tokens,
+                    saved_tokens=saved_tokens,
+                    **details,
+                )
+            )
+
+        for item in explosions:
+            record(
+                item.block,
+                "output",
+                "large_direct" if item.direct_tokens >= LARGE_OUTPUT else "high_share",
+                item.saved_tokens,
+                high_share=item.high_share,
+                session_percent=item.session_percent,
+            )
+        targets = {}
+        if any(item.origins for item in rereads):
+            for session in burn.sessions:
+                ids = {turn["turn_index"]: turn["id"] for turn in session.turns}
+                positions = Counter()
+                for block in session.blocks:
+                    index = block.first_seen_turn
+                    targets[id(block)] = f"op:{ids[index]}:{positions[index]}"
+                    positions[index] += 1
+        for item in rereads:
+            for block in item.reads[1:]:
+                origin = item.origins.get(id(block))
+                record(
+                    block,
+                    "read",
+                    item.reasons[id(block)],
+                    block.quadratic_tokens if origin else 0,
+                    repeat_of=targets.get(id(origin)),
+                )
+        for item in loops:
+            details = {
+                "duplicate_count": len(item.saved_blocks),
+                "streak_length": len(item.calls),
+            }
+            for block in item.saved_blocks:
+                record(
+                    block, "loop", "duplicate_args", block.quadratic_tokens, **details
+                )
+            if not item.repeated_args:
+                record(item.calls[-1], "loop", "consecutive_errors", **details)
+        for item in schemas:
+            for block in item.saved_blocks:
+                record(block, "schema", "unused_schema", block.quadratic_tokens)
     if saved_by_block is not None:
         saved_by_block.update(savings)
     culprits = [

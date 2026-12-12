@@ -1,4 +1,5 @@
 import { ReadError } from "../components/ReadError";
+import { RunEvidence } from "./RunEvidence";
 import { LiveDiagnostics } from "../components/LiveDiagnostics";
 import { type KeyboardEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Problems } from "../components/Problems";
@@ -21,20 +22,25 @@ function flatten(node: TraceNode): TraceNode[] {
   return [node, ...node.children.flatMap(flatten)];
 }
 
-export function RunDetailPage({ runId, lang, target, local }: { runId: number; lang: Lang; target?: string; local?: boolean }) {
+export function RunDetailPage({ runId, lang, target, local, offset, hasOutcomes }: { runId: number; lang: Lang; target?: string; local?: boolean; offset: number; hasOutcomes: boolean }) {
   const t = DASHBOARD[lang];
-  const response = useResource<Trace>(`/api/runs/${runId}/trace`);
+  const [full, setFull] = useState<{ route?: string; selected?: string } | null>(null);
+  const response = useResource<Trace>(full ? `/api/runs/${runId}/trace` : null);
+  const back = <button type="button" className="quiet-button" onClick={() => setFull(null)}>
+    {lang === "ru" ? "К хронологии" : "Back to Session Replay"}</button>;
+  if (!full) return <RunEvidence runId={runId} target={target} offset={offset} lang={lang}
+    openTrace={selected => setFull({ route: target, selected })} />;
   if (response.status !== "ready") return (
     <div className="screen">
-      <a href="#runs">‹ {t.runs}</a>
+      {back}
       {response.status === "loading" ? <p role="status">{t.loading}</p> :
         <ReadError error={response} lang={lang} area={t.waterfall} />}
     </div>
   );
-  return <RunTrace key={target} trace={response.data} lang={lang} target={target} local={local} />;
+  return <RunTrace key={target} trace={response.data} lang={lang} target={full.route === target ? full.selected : target} local={local} hasOutcomes={hasOutcomes} back={back} replay={() => setFull(null)} />;
 }
 
-function RunTrace({ trace, lang, target, local }: { trace: Trace; lang: Lang; target?: string; local?: boolean }) {
+function RunTrace({ trace, lang, target, local, hasOutcomes, back, replay }: { trace: Trace; lang: Lang; target?: string; local?: boolean; hasOutcomes: boolean; back: React.ReactNode; replay: () => void }) {
   const t = DASHBOARD[lang];
   const [view, setView] = useState<View>("waterfall");
   const [initialCap, setInitialCap] = useState("");
@@ -98,6 +104,7 @@ function RunTrace({ trace, lang, target, local }: { trace: Trace; lang: Lang; ta
     else explorer.current?.focus();
   }
   function keyboard(event: KeyboardEvent) {
+    if (view === "xray") return;
     if (event.key === "Escape" && node) {
       event.preventDefault();
       close();
@@ -122,7 +129,7 @@ function RunTrace({ trace, lang, target, local }: { trace: Trace; lang: Lang; ta
   return (
     <div className="trace-layout">
       <header className="trace-heading">
-        <a href="#runs">‹ {t.runs}</a>
+        {back}
         <h1>{trace.label}</h1>
         <div className="trace-summary">
           <span>{fmtInt(trace.root.turns, lang)} {formatTurnsWord(trace.root.turns ?? 0, lang)}</span>
@@ -132,7 +139,7 @@ function RunTrace({ trace, lang, target, local }: { trace: Trace; lang: Lang; ta
         </div>
         {local && <LiveDiagnostics runId={trace.id} lang={lang} />}
       </header>
-      <div className="trace-body">
+      <div className={view === "xray" ? "trace-body trace-context" : "trace-body"}>
         <section className="trace-explorer" ref={explorer} tabIndex={0} aria-label={t.waterfall} onKeyDown={keyboard}>
           <div className="trace-toolbar">
             <div className="segmented" role="group" aria-label={t.run}>
@@ -156,8 +163,8 @@ function RunTrace({ trace, lang, target, local }: { trace: Trace; lang: Lang; ta
               setInitialCap("2000"); setView("whatif");
             }} />}
             {view === "waterfall" && <Problems items={trace.problems} lang={lang} jump={jump} />}
-            {view === "xray" && <ContextXRay all={all} selected={node} lang={lang} select={setSelected} jump={jump} />}
-            {view === "whatif" && <WhatIf initialCap={initialCap} runIds={trace.run_ids} all={all} lang={lang} jump={jump} />}
+            {view === "xray" && <ContextXRay runId={trace.id} all={all} selected={node} lang={lang} select={setSelected} replay={replay} />}
+            {view === "whatif" && <WhatIf initialCap={initialCap} runIds={hasOutcomes ? trace.run_ids : undefined} all={all} lang={lang} jump={jump} />}
             {view === "waterfall" && <TraceWaterfall rows={rows} selected={selected} maximum={maximum} forcedOpen={forcedOpen}
               lang={lang} onSelect={(item) => setSelected(item.id)}
               onToggle={(id) => setOpen((current) => { const next = new Set(current); if (!next.delete(id)) next.add(id); return next; })} />}
@@ -174,13 +181,13 @@ function RunTrace({ trace, lang, target, local }: { trace: Trace; lang: Lang; ta
             </div>}
           </div>
         </section>
-        <div className="inspector-slot" onKeyDown={(event) => {
+        {view !== "xray" && <div className="inspector-slot" onKeyDown={(event) => {
           if (event.key === "Escape" && node) { event.preventDefault(); close(); }
         }}>
-          <NodeInspector key={node?.id} node={node} problem={trace.problems?.find(item => item.target === node?.id)} lang={lang} onClose={close} />
-        </div>
+          <NodeInspector key={node?.id} node={node} problems={trace.problems?.filter(item => item.target === node?.id)} lang={lang} onClose={close} />
+        </div>}
       </div>
-      <HotkeysBar lang={lang} onExpand={expand} onCollapse={collapse} onClose={close} />
+      {view !== "xray" && <HotkeysBar lang={lang} onExpand={expand} onCollapse={collapse} onClose={close} />}
     </div>
   );
 }

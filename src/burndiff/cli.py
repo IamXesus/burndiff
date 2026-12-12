@@ -440,7 +440,7 @@ def materialize(ctx: typer.Context, db: DatabaseOption = None) -> None:
     try:
         with closing(connect(db or ctx.obj, must_exist=True)) as conn:
             blocks = backfill_block_tokens(conn)
-            runs = sync_read_model(conn, load_pricing(), use_cache=False)
+            runs = sync_read_model(conn, load_pricing(), use_cache=False, upgrade=True)
     except (OSError, sqlite3.Error):
         _fail("Could not materialize the SQLite database.")
     console.print(f"Backfilled {blocks} blocks. Materialized {runs} workflows.")
@@ -679,10 +679,10 @@ def _findings(run: RunBurn) -> None:
         table.add_row(
             "tool_output_explosion",
             Text(
-                f"{location} · {block.quadratic_tokens:,} tok · "
+                f"{location} · {block.direct_tokens:,} direct / {block.quadratic_tokens:,} cumulative tok · "
                 f"{_usd(block.quadratic_cost_usd if block.cost_known else None)}"
                 f" · {block.session_percent:.1f}% of session / {block.run_percent:.1f}% of run"
-                f" · save {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}\n{block.preview}"
+                f" · estimated savings {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}\n{block.preview}"
             ),
         )
     for finding in file_reread(run):
@@ -698,19 +698,20 @@ def _findings(run: RunBurn) -> None:
                     [
                         finding.target_path,
                         f"{finding.count} reads",
+                        f"{len(finding.saved_blocks)} exact live repeats",
                         *flags,
-                        f"save {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}",
+                        f"estimated savings {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}",
                     ]
                 )
             ),
         )
     for finding in thrashing_loop(run):
-        reason = "repeated arguments" if finding.repeated_args else "consecutive errors"
+        reason = f"{len(finding.saved_blocks)} repeated arguments" if finding.repeated_args else "consecutive errors"
         table.add_row(
             "thrashing_loop",
             Text(
-                f"{finding.tool_name} · {len(finding.calls)} · {reason}"
-                f" · save {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}"
+                f"{finding.tool_name} · streak {len(finding.calls)} · {reason}"
+                f" · estimated savings {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}"
             ),
         )
     for finding in schema_tax(run):
@@ -719,7 +720,7 @@ def _findings(run: RunBurn) -> None:
             "schema_tax",
             Text(
                 f"session {finding.session_id} · {finding.input_percent:.2f}% · unused {unused}"
-                f" · save {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}"
+                f" · estimated savings {finding.saved_tokens:,} tok / {_usd(finding.saved_cost_usd)}"
             ),
         )
     if table.row_count:

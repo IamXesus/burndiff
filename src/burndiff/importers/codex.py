@@ -4,6 +4,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import replace
 
 from burndiff.analysis.prompt import Calls, call_blocks, response_context, result_blocks
+from burndiff.ir.configuration import EFFORTS, fingerprint, observation, record_inputs
 from burndiff.ir.models import Block, Session, Turn, Usage
 
 from .base import JsonlRecords, content_blocks, number, obj, parse_line, string
@@ -168,6 +169,8 @@ def read_turns(
     session = Session()
     model = None
     effort = None
+    baseline = {}
+    context = {}
     provider = "openai"
     task_turn_id = None
     current = None
@@ -190,10 +193,16 @@ def read_turns(
         kind, data = _entry(record)
         timestamp = string(record.get("timestamp"))
         if kind == "session_meta":
+            baseline = observation(data)
+            context = {}
+            model = effort = task_turn_id = None
             session = Session(string(data.get("id")) or "default", started_at=timestamp)
             provider = string(data.get("model_provider")) or provider
         elif kind == "turn_context":
-            model = string(data.get("model")) or model
+            context = observation(data)
+            if baseline.get("project", "").startswith("repo-") and "git" not in data:
+                context.pop("project", None)
+            model = string(data.get("model"))
             effort = string(data.get("effort"))
             task_turn_id = string(data.get("turn_id"))
         elif kind == "compacted":
@@ -236,8 +245,14 @@ def read_turns(
             yield current
         context_id = string(data.get("turn_id")) or task_turn_id
         meta = {}
+        config = baseline | context
+        for key in ("instructions", "skills", "schemas"):
+            if key in baseline and key in context:
+                config[key] = fingerprint([baseline[key], context[key]])
+        if config:
+            meta["config_v1"] = config
         observed = string(data.get("reasoning_effort")) or effort
-        if observed in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        if observed in EFFORTS:
             meta["reasoning_effort"] = observed
         if context_id:
             meta["turn_id"] = context_id
@@ -255,6 +270,7 @@ def read_turns(
             blocks=blocks,
             meta=meta or None,
         )
+        record_inputs(current)
         blocks = []
         compacted = False
 

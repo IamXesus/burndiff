@@ -1,7 +1,7 @@
 import { ReadError } from "../components/ReadError";
 import { useEffect, useMemo, useState } from "react";
 import { type Filters, type RunSummary, filterQuery, useResource } from "../api";
-import { fmtDate, fmtInt, fmtPct, fmtTok, fmtUsd } from "../format";
+import { fmtDate, fmtInt, fmtPct, fmtTok, fmtUsd, sessionLabel } from "../format";
 import { DASHBOARD, type Lang, formatRunsCount, stageLabel } from "../i18n";
 
 type SortKey = "label" | "turns" | "total_tokens" | "cache_hit_percent" | "cache_busts_count" | "cost_usd" | "last_turn_at";
@@ -18,7 +18,8 @@ export function RunsPage({ filters, lang, onClear }: { filters: Filters; lang: L
   const result = useResource<RunSummary[]>(`/api/runs?${filterQuery(filters, query)}`);
   const data = result.status === "ready" ? result.data : null;
   const rows = useMemo(() => (data ? [...data] : []).sort((a, b) => {
-    const left = a[sort.key], right = b[sort.key];
+    const left = sort.key === "label" ? sessionLabel(a, lang) : a[sort.key];
+    const right = sort.key === "label" ? sessionLabel(b, lang) : b[sort.key];
     if (left == null) return right == null ? a.id - b.id : 1;
     if (right == null) return -1;
     const value = typeof left === "number" && typeof right === "number"
@@ -57,7 +58,7 @@ export function RunsPage({ filters, lang, onClear }: { filters: Filters; lang: L
               </tr></thead>
               <tbody>{rows.map((run) => (
                 <tr key={run.id}>
-                  <th scope="row"><a className="run-link" href={`#runs/${run.id}`} title={run.label}>{run.label}</a>
+                  <th scope="row"><a className="run-link" href={`#runs/${run.id}`}>{sessionLabel(run, lang)}</a>
                     {run.models.length > 0 && <div className="badge-group model-badges">
                       {run.models.map((model) => <span className="badge" key={model}>{model}</span>)}
                     </div>}

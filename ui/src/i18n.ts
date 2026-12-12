@@ -107,6 +107,24 @@ export function bustReasonLabel(reason: string | null, lang: Lang): string {
   return map[reason]?.[lang] ?? (lang === "ru" ? "Причина неизвестна" : "Reason unknown");
 }
 
+const observations: Record<string, [string, string]> = {
+  exact_read: ["Same content still in context", "То же содержимое ещё в контексте"],
+  same_path: ["Same path, duplicate not verified", "Тот же путь, дубликат не подтверждён"],
+  changed_args: ["Read arguments or range changed", "Изменились аргументы или диапазон чтения"],
+  changed_content: ["File contents changed", "Содержимое файла изменилось"],
+  after_compaction: ["Read after compaction", "Чтение после сжатия"],
+  cross_session: ["Same path across sessions", "Один путь в разных сессиях"],
+  duplicate_args: ["Repeated tool arguments", "Повтор аргументов инструмента"],
+  consecutive_errors: ["Consecutive tool errors", "Серия ошибок инструмента"],
+  large_direct: ["Large individual result", "Большой разовый ответ"],
+  high_share: ["High cumulative share", "Высокая накопленная доля"],
+  unused_schema: ["Unused tool schema", "Схема неиспользованного инструмента"],
+};
+
+export function observationLabel(reason: string | null | undefined, lang: Lang) {
+  return observations[reason ?? ""]?.[lang === "ru" ? 1 : 0] ?? (lang === "ru" ? "Наблюдение" : "Observation");
+}
+
 export function detectorTagLabel(tag: string, lang: Lang): string {
   const map: Record<string, Record<Lang, string>> = {
     tool_output_explosion: { en: "Output explosion", ru: "Разрастание" },
@@ -272,7 +290,7 @@ export const COPY = {
     findingTypeReread: "File re-read",
     findingTypeThrashing: "Thrashing loop",
     findingTypeSchema: "Schema tax",
-    findingSavePrefix: "If fixed → saves",
+    findingSavePrefix: "Estimated savings:",
     // Compare
     compareWorkflow: "Workflow",
     compareAllWorkflows: "All runs",
@@ -322,7 +340,7 @@ export const COPY = {
     metricUncached: "Uncached input",
     metricCacheWrite: "Cache write",
     metricOutput: "Output",
-    metricRereads: "File re-reads",
+    metricRereads: "Same-path re-reads",
   },
   ru: {
     skipToContent: "Перейти к основному содержимому",
@@ -443,7 +461,7 @@ export const COPY = {
     findingTypeReread: "Повторное чтение файла",
     findingTypeThrashing: "Зацикливание",
     findingTypeSchema: "Налог на схемы тулов",
-    findingSavePrefix: "Если исправить → экономия",
+    findingSavePrefix: "Оценка экономии:",
     // Compare
     compareWorkflow: "Воркфлоу",
     compareAllWorkflows: "Все прогоны",
@@ -494,25 +512,27 @@ export const COPY = {
     metricUncached: "Без кэша",
     metricCacheWrite: "Запись в кэш",
     metricOutput: "Выход",
-    metricRereads: "Повторные чтения",
+    metricRereads: "Чтения по тому же пути",
   },
 } as const;
 
 export const DASHBOARD = {
   en: {
-    overview: "Overview", runs: "Runs", compare: "Compare", outcomes: "Deliveries", filters: "Filters",
+    overview: "Overview", runs: "Sessions", contextView: "Context", compare: "Compare", outcomes: "Deliveries", filters: "Filters",
+    tools: "Tools",
+    versions: "Runs and versions", cohorts: "Cohorts",
     source: "Source", model: "Model", period: "Period", all: "All",
     hideNoise: "Hide background and single-turn runs", dark: "Dark", light: "Light", theme: "Theme",
     allTime: "All time", hour24: "Last 24 hours", day7: "Last 7 days", day30: "Last 30 days",
     overviewIntro: "Token usage, cache efficiency, and spend across your workflow runs.",
-    runsIntro: "Search workflow runs and open a trace to inspect individual turns.",
+    runsIntro: "Open a run to review its sessions, tool calls and results in order.",
     tokens: "Tokens", totalTokens: "Total tokens", spend: "Total spend", turns: "Turns",
     cacheHit: "Cache hit", cacheBust: "Cache bust", busts: "Cache busts",
     cached: "Cached", uncached: "Uncached", output: "Output", partial: "Partial",
     unpriced: "Unpriced turns", mix: "Token breakdown", trend: "Usage over time",
     topRuns: "Top runs", highestCost: "Highest cost", mostWaste: "Most waste",
-    wasteTitle: "Detected waste", waste: "Waste", savings: "Potential savings",
-    run: "Run", stages: "Stages", sessions: "Sessions", lastActivity: "Last activity",
+    wasteTitle: "Estimated savings", waste: "Potential savings", savings: "Potential savings",
+    run: "Run", stages: "Stages", sessions: "Sessions", lastActivity: "Last activity", replay: "Session Replay",
     searchRuns: "Search runs…", searchTrace: "Search trace…", empty: "No runs match these filters.",
     emptyTrace: "No trace entries match.", emptySeries: "No dated turns in this period.",
     clear: "Clear filters", loading: "Loading…", failed: "Could not load data.", retry: "Retry",
@@ -530,19 +550,21 @@ export const DASHBOARD = {
     tool_schema: "Tool schema", request: "Request", response: "Response",
   },
   ru: {
-    overview: "Обзор", runs: "Прогоны", compare: "Сравнение", outcomes: "Поставки", filters: "Фильтры",
+    overview: "Обзор", runs: "Сессии", contextView: "Контекст", compare: "Сравнение", outcomes: "Поставки", filters: "Фильтры",
+    tools: "Инструменты",
+    versions: "Прогоны и версии", cohorts: "Выборки",
     source: "Источник", model: "Модель", period: "Период", all: "Все",
     hideNoise: "Скрыть фоновые и одноходовые прогоны", dark: "Тёмная", light: "Светлая", theme: "Тема",
     allTime: "Всё время", hour24: "Последние 24 часа", day7: "Последние 7 дней", day30: "Последние 30 дней",
     overviewIntro: "Расход токенов, эффективность кэша и стоимость прогонов.",
-    runsIntro: "Найдите прогон и откройте трассировку, чтобы разобрать отдельные ходы.",
+    runsIntro: "Откройте прогон, чтобы посмотреть его сессии, вызовы и результаты по порядку.",
     tokens: "Токены", totalTokens: "Всего токенов", spend: "Стоимость", turns: "Ходы",
     cacheHit: "Попадания в кэш", cacheBust: "Сброс кэша", busts: "Сбросы кэша",
     cached: "Из кэша", uncached: "Вне кэша", output: "Вывод", partial: "Частично",
     unpriced: "Ходы без тарифа", mix: "Структура токенов", trend: "Расход по времени",
     topRuns: "Прогоны с наибольшим расходом", highestCost: "По стоимости", mostWaste: "По потерям",
-    wasteTitle: "Выявленные потери", waste: "Потери", savings: "Возможная экономия",
-    run: "Прогон", stages: "Этапы", sessions: "Сессии", lastActivity: "Последний ход",
+    wasteTitle: "Оценка экономии", waste: "Возможная экономия", savings: "Возможная экономия",
+    run: "Прогон", stages: "Этапы", sessions: "Сессии", lastActivity: "Последний ход", replay: "Хронология сессии",
     searchRuns: "Поиск прогонов…", searchTrace: "Поиск в трассе…", empty: "Нет прогонов по этим фильтрам.",
     emptyTrace: "Подходящих записей нет.", emptySeries: "За этот период нет ходов с датой.",
     clear: "Сбросить фильтры", loading: "Загрузка…", failed: "Не удалось загрузить данные.", retry: "Повторить",

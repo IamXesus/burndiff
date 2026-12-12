@@ -212,6 +212,26 @@ def test_legacy_codex_deduplicates_cumulative_totals(repo, tmp_path):
     ]
 
 
+def test_snapshot_uses_only_inputs_before_each_usage_record(repo, tmp_path):
+    usage = {"type": "token_usage_record", "payload": {"usage": {"in": 10, "out": 5}}}
+    path = _write(tmp_path / "sample.jsonl", [
+        {"type": "turn_context", "payload": {"model": "first", "effort": "high"}},
+        usage,
+        {"type": "turn_context", "payload": {"cwd": "/private/work", "cli_version": "sk-private"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "developer", "content": "<skills_instructions>private"}},
+        {"type": "additional_tools", "payload": {"tools": [{"name": "private"}]}},
+        usage,
+        {"type": "response_item", "payload": {"type": "message", "role": "system", "content": "later"}},
+    ])
+    import_file(repo, path)
+    first, second = _rows(repo, "SELECT model, meta_json FROM turns ORDER BY turn_index")
+    assert first[0] == "first" and json.loads(first[1]) == {"reasoning_effort": "high"}
+    assert second[0] is None and "private" not in second[1]
+    config = json.loads(second[1])["config_v1"]
+    assert set(config) == {"project", "skills", "schemas"}
+    assert config["project"].startswith("cwd-")
+
+
 def test_claude_groups_assistant_fragments_and_separates_sidechain(repo):
     result = import_file(repo, FIXTURES / "claude_sample.jsonl")
     assert result.source is Format.CLAUDE

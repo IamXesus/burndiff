@@ -30,7 +30,7 @@ CACHE_REASONS = {
 
 def problem_order(item):
     return (
-        {"cache": 1, "estimate": 2}.get(item["kind"], 0),
+        {"command": 0, "tool": 0, "provider": 0, "cache": 1}.get(item["kind"], 2),
         -(item.get("tokens") or 0),
     )
 
@@ -51,6 +51,8 @@ def turn_problems(run_id, turn, entries):
     )
     for position, block in enumerate(entries):
         target = f"op:{turn['id']}:{position}"
+        for evidence in block.get("evidence", ()):
+            yield dict(location, target=target, **evidence)
         if block["is_error"] and not block.get("replayed_event"):
             key = block["tool_name"], block["args_hash"]
             if block["kind"] == "tool_call" and failures[key]:
@@ -70,13 +72,6 @@ def turn_problems(run_id, turn, entries):
                 tool=name if name in SAFE_TOOLS else None,
                 code=code if code and -255 <= code <= 255 else None,
             )
-        elif block.get("waste") and not block["is_error"]:
-            yield dict(
-                location,
-                target=target,
-                kind="estimate",
-                tokens=block["quadratic_tokens"],
-            )
     target = f"turn:{turn['id']}"
     if 400 <= (turn["status_code"] or 0) <= 599:
         yield dict(location, target=target, kind="provider", code=turn["status_code"])
@@ -92,7 +87,7 @@ def turn_problems(run_id, turn, entries):
 
 
 def overview_problems(
-    conn, burn: RunBurn, waste_blocks: set[int], pairs: dict[int, int]
+    conn, burn: RunBurn, evidence: dict[int, list[dict]], pairs: dict[int, int]
 ):
     copies = {
         pairs[key]: value for key, value in stored_blocks(conn, list(pairs)).items()
@@ -107,11 +102,11 @@ def overview_problems(
             paired = copies.get(turn["id"], [])
             entries = []
             if any(
-                block.is_error or id(block) in waste_blocks for block in original
+                block.is_error or id(block) in evidence for block in original
             ) or any(block["is_error"] for block in paired):
                 entries = merge_blocks(
                     [
-                        dict(asdict(block), waste=id(block) in waste_blocks)
+                        dict(asdict(block), evidence=evidence.get(id(block), ()))
                         for block in original
                     ],
                     paired,

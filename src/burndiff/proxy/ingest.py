@@ -21,6 +21,7 @@ from burndiff.ir.classify import (
     digest,
     explicit_run_key,
 )
+from burndiff.ir.configuration import EFFORTS, observation
 from burndiff.ir.db import connect
 from burndiff.ir.models import Block, Session, Turn, Usage
 from burndiff.ir.repo import Repository
@@ -297,8 +298,10 @@ def ingest(
     model = capture.usage.model or (request or {}).get("model") or path_model
     reasoning = (request or {}).get("reasoning")
     effort = reasoning.get("effort") if isinstance(reasoning, dict) else (request or {}).get("reasoning_effort")
-    if isinstance(effort, str) and effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+    if isinstance(effort, str) and effort in EFFORTS:
         meta["reasoning_effort"] = effort
+    if safe_request and (config := observation(safe_request, transcript=False)):
+        meta["config_v1"] = config
     model = model if isinstance(model, str) else None
     if provider == "anthropic":
         meta["cache_ttl_seconds"] = anthropic_ttl(request or {}, meta)

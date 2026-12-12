@@ -252,6 +252,7 @@ class Projection:
     waste_tokens: int = 0
     waste_cost: dict = field(default_factory=dict)
     issues: list = field(default_factory=list)
+    evidence_version: int = 0
     waste_basis: bytes = b""
     hours: dict[str, list[Hour]] = field(default_factory=dict)
     overlay: bool = False
@@ -269,6 +270,7 @@ class Projection:
                 self.waste_tokens,
                 self.waste_cost,
                 self.issues,
+                self.evidence_version,
             ]
         )
 
@@ -310,13 +312,11 @@ def _waste_projection(
     current = CostAccumulator()
     saved = {}
     burn = analyze_run(conn, run, catalog, use_cache=use_cache, turn_ids=turn_ids)
-    waste_blocks = set()
-    _, _, waste = _findings(
-        burn, waste_blocks, total_costs=current, saved_by_block=saved
-    )
+    evidence = {} if issues is not None else None
+    _, _, waste = _findings(burn, evidence, total_costs=current, saved_by_block=saved)
     if issues is not None:
         sources = {row["id"]: (row, paired) for row, paired in canonical}
-        for item in overview_problems(conn, burn, waste_blocks, pairs):
+        for item in overview_problems(conn, burn, evidence, pairs):
             row, paired = sources[item["turn_id"]]
             issues.append((row["source"], paired, row["model"], row["timestamp"], item))
     raw = {row["id"]: row for row, _ in canonical}
@@ -394,7 +394,9 @@ def _project(conn, run, created_at, catalog, key, *, waste, use_cache):
             *(row["model"] or "" for row, _ in canonical),
         ]
     ).casefold()
-    projection = Projection(run, created_at, len(canonical), models, search, key)
+    projection = Projection(
+        run, created_at, len(canonical), models, search, key, evidence_version=1
+    )
     projection.hours = _hours(canonical)
     budget = Budget()
     for row, _ in canonical:
@@ -533,9 +535,16 @@ def _publish(conn, previous, projections, state, catalog) -> bool:
 
 
 def sync_read_model(
-    conn: sqlite3.Connection, catalog: PricingCatalog, *, use_cache=True
+    conn: sqlite3.Connection, catalog: PricingCatalog, *, use_cache=True, upgrade=False
 ) -> int:
     with _SYNC_LOCK:
+        if upgrade:
+            with conn:
+                conn.execute("""
+                    INSERT OR IGNORE INTO dirty_runs (run_id, dirty_seq)
+                    SELECT workflow_key, dirty_seq FROM workflow_summaries, read_model_meta
+                    WHERE json_extract(summary, '$[10]') IS NULL
+                """)
         while True:
             with conn:
                 conn.execute("BEGIN")
@@ -701,6 +710,7 @@ def _query(
 
     highlights = []
     groups = {}
+    legacy_estimates = False
     for entry in projections:
         run = entry.run
         if (hide_noise and (run.run_kind == "background" or entry.count == 1)) or (
@@ -764,6 +774,7 @@ def _query(
             "last_turn_at": last,
         }
         if waste:
+            legacy_estimates |= not entry.evidence_version
             seen = set()
             counted = set()
             for origin, paired, name, instant, item in entry.issues:
@@ -844,6 +855,7 @@ def _query(
             savings.add_cost(None, turns=costs.unpriced_turns)
         summaries.append(summary)
     return summaries, {
+        "legacy_estimates": legacy_estimates,
         "problem_groups": sorted(
             groups.values(), key=lambda group: (-group["runs"], -group["events"])
         ),
@@ -905,7 +917,7 @@ def _publish_filtered(db: Path, selector: str, state, missing: list) -> None:
 def query_overview(
     conn, catalog, source, model, period: Period, hide_noise, *, db=None
 ):
-    selector = _json([period, source, model])
+    selector = _json(["evidence-v1", period, source, model])
     state, filtered, missing = None, {}, []
     if source is not None or model is not None or period != "all":
         try:

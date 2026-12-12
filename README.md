@@ -66,7 +66,7 @@ Python environment and dependencies are cached. To install into an active Python
 environment, run `pip install ./dist/burndiff-0.3.2-py3-none-any.whl`.
 
 The demo seeds two synthetic runs, `v1` and `v2`. Open Overview at
-http://127.0.0.1:8788, then open a run from Runs or select both versions in
+http://127.0.0.1:8788, then open a run from Sessions or select both versions in
 Compare. Use `demo --no-open` to start the server without opening a browser, or
 `demo --no-ui` to seed the database without starting the server. Run
 `burndiff ui` to browse existing runs. Both commands accept `--host`, `--port`,
@@ -352,25 +352,64 @@ counts tokens spent resending tool results.
 
 ### Web UI
 
-For an existing database, run `burndiff materialize --db ~/.burndiff/burndiff.db`
-before opening the updated dashboard. This fills in historical block token
-counts and builds the SQLite summaries. New captures refresh the summaries
-incrementally. It is safe to repeat the command.
+Run pages work without rebuilding an existing database. Overview flags older
+estimates until the affected workflows change or you run the optional
+`burndiff materialize --db ~/.burndiff/burndiff.db` to backfill token counts
+and upgrade old projections. The command is safe to repeat.
 
-Overview shows usage, spend, cache hits, and estimated savings. Runs lists
-task and thread histories with search and sorting. Filter by source, model,
-or time period in the sidebar. The UI offers English and Russian plus dark
-and light themes. The screenshots use synthetic data.
+**Overview** (`#overview`) ranks observations by affected runs, then by event
+count. Follow a sample to the exact turn or operation. An exit code is not a
+root cause. Expand advanced analytics for usage, cache, spend and estimated
+savings. **Sessions** (`#runs`) lists searchable runs; a run may contain
+multiple sessions. Filter by source, model or period in the sidebar. Clearing
+filters also reveals background and single-turn runs. The bundled UI works
+with the local server offline, in English or Russian, with light and dark themes.
+The screenshots use synthetic data.
 
 ![Runs table with source, model, and period filters](docs/runs-dark.png)
 
-**What to check** links from Overview to the recorded turn or operation. It
-prioritizes failed tools and model requests over cache drops and heuristic
-estimates. An exit code is not a root cause. **Retry read** repeats only the
-failed dashboard GET, never a command or model request.
+**Tools** (`#tools`) uses the sidebar filters. Expand a tool for up to five
+examples linked to exact Replay events, without loading previews. Errors count
+each failed call once; the denominator includes matched calls and explicit
+failures, not calls with an unknown outcome. Results without calls are separate.
+Mean, nearest-rank p95 and direct tokens use measured outputs, including orphan
+results. Context estimates count those outputs on each selected turn carrying
+them (for imports, until compaction). Missing sizes are not zeros. Names outside
+the safe list are grouped separately from unnamed tools.
 
-In **Context X-Ray**, select a turn and expand a category to see each block's
-first and last turn in that session. Recorded compactions start new intervals.
+**Context** (`#context`) starts at the last Replay selection when available.
+Choose a run, range and turn, then follow a block back to Replay. This view
+includes all runs, independent of sidebar filters. **Compare** (`#compare`)
+keeps run/version comparisons alongside **Cohorts** (`#cohorts`). Deliveries
+and delivery verification appear with saved task snapshots. `#outcomes`,
+`#outcomes?task=ID` and `#profiler` still open directly. **Retry read** repeats
+only the failed dashboard GET, never a command or model request.
+
+**Evidence for an external agent.** In Replay, expand a turn or select an
+operation and use the JSON download. The file stays local until you share it.
+Schema v1 includes `burndiff_version`, `scope` (canonical local run, session,
+turn and target IDs), `provenance` (source, paired copy and usage origin),
+`turn`, `operations`, `coverage`, `assumptions` and `omissions`. A turn includes
+its first 30 operations at most; an operation includes only itself. Coverage
+counts recorded operations, included, sized and omitted entries. Turn totals
+cover the whole turn, not the selection; truncated totals are `null`. Block
+sizes can be estimates. Only fixed event and tool names are allowed; no
+messages, output, arguments, paths, session names, provider IDs, model names
+or configuration are exported, even with a preview open. Review local IDs
+and metrics before sharing. No external service or built-in model is called.
+
+In **Session Replay**, expand a turn and open **Context X-Ray** without loading
+the full trace. Compare input and block changes with the previous recorded turn
+of the same session. Expand a category to see first and last appearances and
+link to the block's first Replay operation in that interval. Repeats count
+tokens sent after the first appearance across the whole interval, not new calls.
+Archived requests show captured blocks, not hidden server history. Imports are
+reconstructed until the next compaction. Matches without IDs are estimates.
+Missing schemas say nothing about tool use. Unattributed input is the remainder
+after sized blocks; a dash means unknown, not zero. Cache loss compares previous
+reads plus writes with current reads. A changed section alone cannot prove loss.
+The optional cap simulates block sizes on this turn, not billing or response quality.
+Recorded compactions start new intervals.
 System/developer roles, explicit instruction headers and recognized file reads
 such as `SKILL.md` are clues, not proof that a skill ran. Missing history,
 unrecorded compactions and tokenizer differences can leave unattributed input
@@ -385,15 +424,36 @@ input, until expiry or compaction. Cache writes, output and price tiers stay
 fixed. Missing prices remain unknown. This local estimate never reruns a model,
 changes a recording or guarantees the same answer.
 
-When a rule affects a result, open **Verify against deliveries** and select a
+With saved task snapshots, when a rule affects a result, open **Verify against deliveries** and select a
 follow-up revision. [Offline example and report criteria](docs/outcomes.md#verification)
 show how to export the projection and measured outcomes without trace content.
 
-Open a run to see its Waterfall, Flamegraph, and Findings views. The Waterfall
+**Session Replay** opens first. Turns are ordered by recorded time across
+sessions, then by session and turn index for ties or missing dates (undated
+turns come last). Generated names fall back to source and run number. Each
+row shows a short sequence of recorded events; expand it for the operation
+list. Archived prompts are decoded only for the selected turn and its
+preceding context. Exit codes and HTTP status are evidence, not a diagnosis.
+Only recorded durations and known costs are shown.
+
+Links such as `#runs/1/op:42:3` open the matching page directly, without
+loading transcript previews. Use **Show content** to request a single
+redacted preview (up to 16 KiB). Use `↑`/`↓` to move between entries and
+`Esc` to close the preview or collapse the turn. Choose **Open full trace**
+for Waterfall, Flamegraph, and Findings. The Waterfall
 groups turns and tool operations by stage and session. Select a row to inspect
 token and cost breakdowns, block metadata, or available cache diffs.
 With focus in the Waterfall, use `↑` and `↓` to navigate, `E` to expand all,
 `W` to collapse all, and `Esc` to close the Inspector.
+
+Same-path reads are observations, not savings. Only matching live content,
+tool and recorded arguments in one uncompacted context count as exact repeats.
+For a streak of calls A, B, A, only the last A repeats arguments. A single
+result of at least 2,000 tokens and a cumulative share above 15% of session
+block tokens are independent signals. Savings from clipping to 500 tokens
+are estimates; overlapping estimates for the same block are not added twice.
+Run `python tests/evidence_bench.py` to time the first and five repeated
+local ASGI reads on a synthetic 3,200-turn run, excluding fixture setup.
 
 ![Waterfall with grouped trace rows and the Inspector showing a cache bust](docs/waterfall-dark.png)
 
@@ -405,16 +465,41 @@ includes output.
 
 ![Compare showing baseline and candidate workflow groups with token and cost deltas](docs/compare-dark.png)
 
+**Compare → Cohorts** (`#cohorts`) selects A and B independently, including
+background runs. Each side filters individual turns by inclusive UTC dates,
+source, model, project and configuration. Means divide selected totals by
+distinct recorded sessions with matching turns, not by runs or days. A confirmed
+proxy/Codex pair matches either source but counts once, using the proxy session
+and usage. The groups may overlap. Missing filter data, mismatches and truncated
+usage are excluded separately; estimates are flagged. Known cost covers only
+priced turns. Cost per session and its delta require full coverage. Small
+samples (under five sessions), mixed sources and models limit interpretation.
+
+Expand a Replay turn to inspect its **Configuration snapshot**. New captures
+store only optional fields in existing turn metadata, without scanning Git,
+opening project files or backfilling history. `repo-` fingerprints the recorded
+remote; `cwd-` identifies only the recorded directory, not a verified repository.
+Configuration IDs combine available client version, Git revision, observed model
+and effort, and fingerprints of recorded instructions, skills and tool declarations.
+Project is a separate filter. The 24-hex SHA-256 prefixes are local comparison
+keys, not proof of identical environments. A dash means not recorded. Existing
+model and effort observations remain usable without a schema migration.
+
 ### Read-only Web API
 
 The API schema is available at `/openapi.json`. All routes below use `GET`.
 
 | Route | Result |
 | --- | --- |
-| `/api/meta` | Available sources and models, and whether the database contains visible runs |
+| `/api/meta` | Available sources, models and visible runs; `has_outcomes: true` when task snapshots exist |
+| `/api/tools?source=codex&period=7d&hide_noise=true` | Tool statistics and bounded Replay examples. Also accepts `model`. |
 | `/api/overview` | Token and cost totals, trend, run rankings, and estimated savings |
 | `/api/runs` | Runs with canonical IDs |
 | `/api/runs/{run_id}` | Run metrics, stages, budget, flamegraph, findings, and sessions |
+| `/api/runs/{run_id}/summary` | Canonical turn count, total tokens, cost and sources; no block analysis |
+| `/api/runs/{run_id}/evidence/export?target=op:42:0` | JSON attachment, one operation (zero-based) or `target=turn:42` for up to 30. Target required. No preview mode. |
+| `/api/runs/{run_id}/evidence` | `offset` and `limit` (default 30, max 100). `target=turn:ID` opens a turn with `op_offset`; `target=op:ID:N` locates both pages. Operation indices start at zero. `preview=true` requires an operation target and returns content only for that operation. |
+| `/api/runs/{run_id}/context?turn_id=42` | Selected turn, previous turn, compactions, cache evidence and block lifetimes without content (global turn ID) |
 | `/api/runs/{run_id}/trace` | Task, stage, session, turn, and operation tree |
 | `/api/runs/{run_id}/flamegraph?stage=plan&metric=quadratic_tokens` | Flamegraph with the requested node `value`. Omit `stage` for the whole run. Metrics are `quadratic_tokens`, `direct_tokens`, and `cost_usd`. |
 | `/api/runs/{run_id}/findings` | Four detectors' findings |
@@ -423,6 +508,7 @@ The API schema is available at `/openapi.json`. All routes below use `GET`.
 | `/api/turns/{turn_id}/cache-diff` | Turn details and available prefix diff, keyed by global turn ID |
 | `/api/turns/{turn_id}/detail` | Turn metrics and sanitized block previews |
 | `/api/compare?a=v1&b=v2&flow=kandev-mvp` | Comparison by version or run ID |
+| `/api/cohorts?a_to=2026-03-06&b_from=2026-03-07` | Each `a_` / `b_` prefix accepts `from`, `to`, `source`, `model`, `project`, `config`. `facets` lists up to 100 frequent values per field; totals are not capped. Replay `turns[].snapshot` provides full filter IDs. |
 
 In the run summary, `budget_breakdown` divides tokens among cache reads, other
 input, output, and recomputed input from confirmed cache busts. The budget caps

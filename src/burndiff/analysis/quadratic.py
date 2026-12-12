@@ -176,7 +176,7 @@ class BlockBurn:
     from_exec: bool = False
     content_hash: str | None = None
     read_unverified: bool = False
-    read_blob_id: int | None = None
+    event_key: tuple | None = None
 
     @property
     def category(self) -> str:
@@ -239,6 +239,9 @@ def _archived_lifetimes(
     boundaries: list[int],
     *,
     use_prefix: bool,
+    measure: bool = True,
+    full_text: bool = False,
+    outputs_only: bool = False,
 ) -> list[BlockBurn]:
     active: dict[tuple, BlockBurn] = {}
     seen_events: dict[tuple, BlockBurn] = {}
@@ -316,18 +319,21 @@ def _archived_lifetimes(
                     turn["stage"],
                     block.kind,
                     block.role,
-                    text[:200],
+                    text if full_text else text[:200],
                     block.target_path,
                     block.tool_name,
                     args_hash,
                     block.is_error,
                     replayed_event=event in seen_events,
+                    event_key=event,
                     first_seen_turn=index,
                     direct_tokens=(
                         block.token_count
                         if block.token_count is not None
                         else count_tokens(text)
                         if text
+                        and measure
+                        and (not outputs_only or block.kind in TOOL_OUTPUTS)
                         else 0
                     ),
                     from_exec=block.kind == "tool_call"
@@ -382,6 +388,7 @@ def _lifetimes(
         stored_ids,
     )
     pending = defaultdict(deque)
+    verified_reads = {}
     for row in stored:
         first = row["first_seen_turn"]
         if first not in positions:
@@ -416,8 +423,15 @@ def _lifetimes(
             from_exec=is_expanded_call(row),
             content_hash=row["content_hash"],
             read_unverified=row["kind"] == "file_read" and not row["blob_id"],
-            read_blob_id=row["blob_id"] if row["kind"] == "file_read" else None,
         )
+        if block.kind == "file_read" and row["blob_id"]:
+            blob = row["blob_id"]
+            if blob not in verified_reads:
+                verified_reads[blob] = None
+            else:
+                if verified_reads[blob] is None:
+                    verified_reads[blob] = REDACTED.encode() not in repo.read_blob(blob)
+                block.read_unverified = not verified_reads[blob]
         key = block.tool_name, block.args_hash
         if block.kind == "tool_call" and block.tool_name:
             pending[key].append(block)
@@ -617,13 +631,22 @@ def _analyze_run(
         """,
         (DEFAULT_STAGE, *run.run_ids),
     )
+    rows = list(rows)
+    pairs = run_turn_pairs(rows)
+    compacted = {
+        pairs[row["id"]] for row in rows if row["id"] in pairs and row["is_compaction"]
+    }
     repo = Repository(conn)
     sessions = []
     flamegraph = FlameNode(run.label)
     for session_id, group in groupby(
-        dedupe_run_turns(rows), key=lambda row: row["session_id"]
+        (row for row in rows if row["id"] not in pairs),
+        key=lambda row: row["session_id"],
     ):
-        session_rows = list(group)
+        session_rows = [
+            dict(row, is_compaction=1) if row["id"] in compacted else row
+            for row in group
+        ]
         turns = [
             dict(
                 row,

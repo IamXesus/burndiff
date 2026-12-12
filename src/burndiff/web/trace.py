@@ -6,16 +6,29 @@ from dataclasses import asdict
 from hashlib import sha256
 
 from burndiff.analysis.compare import Metrics
+from burndiff.analysis.exec_parser import execution_code
 from burndiff.analysis.operations import merge_blocks, stored_blocks
 from burndiff.analysis.overview import timestamp
 from burndiff.analysis.pricing import PricingCatalog, price_for
-from burndiff.analysis.problems import problem_order, turn_problems
+from burndiff.analysis.problems import (
+    COMMANDS,
+    SAFE_TOOLS,
+    problem_order,
+    turn_problems,
+)
 from burndiff.analysis.prompt import prompt_blocks
-from burndiff.analysis.quadratic import BlockBurn, RunBurn
+from burndiff.analysis.quadratic import (
+    TOOL_OUTPUTS,
+    BlockBurn,
+    RunBurn,
+    _archived,
+    _archived_lifetimes,
+)
 from burndiff.importers.base import obj, split_images
+from burndiff.ir.configuration import message_category
 from burndiff.ir.local_refs import resolve
 from burndiff.ir.repo import Repository
-from burndiff.ir.scrub import REDACTED, content_text, scrub, scrub_text
+from burndiff.ir.scrub import content_text, scrub, scrub_text
 
 PREVIEW_BYTES = 16 * 1024
 
@@ -29,18 +42,7 @@ def context_category(block: BlockBurn) -> str:
             return "instructions"
         return "results"
     if block.kind == "msg":
-        header = block.preview.lstrip().lower()
-        if header.startswith(("<skill>", "<skills_instructions>", "# skill.md\n")):
-            return "skills"
-        if block.role in {"developer", "system"} or header.startswith(
-            (
-                "# agents.md instructions",
-                "<instructions>",
-                "# agents.md\n",
-            )
-        ):
-            return "instructions"
-        return "messages"
+        return message_category(block.role, block.preview)
     if block.kind in {"tool_call", "tool_schema", "thinking", "image"}:
         return block.kind
     return "other"
@@ -81,10 +83,11 @@ def _operation(block: dict, turn_id: int, index: int, *, waste: bool = False) ->
 
 def _parsed_blocks(provider: str, request: dict) -> list[dict]:
     result = []
-    for _, block in prompt_blocks(provider, request):
+    for position, block in prompt_blocks(provider, request):
         body = content_text(scrub(block.content))
         result.append(
             {
+                "event_key": position if position[0] in ("call", "result") else None,
                 "kind": block.kind,
                 "role": block.role,
                 "target_path": block.target_path,
@@ -138,6 +141,180 @@ def _response_blocks(repo: Repository, records: list[dict]) -> list[dict]:
     return result
 
 
+def _event_blocks(conn, row, previous, duplicate_id, *, full_text, copy_positions):
+    repo = Repository(conn)
+    turn_id = row["id"]
+    stored = stored_blocks(conn, [turn_id] + ([duplicate_id] if duplicate_id else []))
+    records = stored.get(turn_id, [])
+    if _archived(row):
+        window = [row]
+        if previous is not None and not row["is_compaction"]:
+            window.insert(0, previous)
+        blocks = [
+            asdict(block)
+            for block in _archived_lifetimes(
+                repo, window, [], use_prefix=False, measure=False, full_text=full_text
+            )
+            if block.first_seen_turn == row["turn_index"]
+        ]
+        for block in blocks:
+            if not block["direct_tokens"]:
+                block["direct_tokens"] = None
+    else:
+        blocks = records
+    blocks = merge_blocks(
+        blocks, stored.get(duplicate_id, []), copy_positions=copy_positions
+    )
+    if row["source"] == "proxy" and row["provider"] == "openai_responses":
+        blocks = merge_blocks(blocks, _response_blocks(repo, records))
+    return blocks
+
+
+def _event(block):
+    kind = block["kind"]
+    name = (block["tool_name"] or "").rsplit(":", 1)[-1]
+    role = block["role"]
+    code = (
+        execution_code(block["preview"])
+        if kind in TOOL_OUTPUTS and name in COMMANDS
+        else None
+    )
+    return {
+        "event": kind
+        if kind
+        in {
+            "msg",
+            "tool_call",
+            "tool_result",
+            "file_read",
+            "tool_schema",
+            "thinking",
+            "image",
+            "request",
+            "response",
+        }
+        else "op",
+        "role": role
+        if role in {"user", "assistant", "system", "developer", "tool"}
+        else None,
+        "tool": name if name in SAFE_TOOLS else None,
+        "exit_code": code if code is not None and -255 <= code <= 255 else None,
+        "is_error": bool(block["is_error"] or code),
+    }
+
+
+def replay_activity(conn, rows, copies):
+    """Show a short sequence and the first failed result without opening archives."""
+    activity = defaultdict(list)
+    owners = {
+        copies[row["id"]]["id"] if row["id"] in copies else row["id"]: row
+        for row in rows
+    }
+    if not owners:
+        return activity
+    ids = ",".join("?" for _ in owners)
+    blocks = conn.execute(
+        f"""WITH failures AS (
+                SELECT turn_id, COALESCE(MIN(block_index) FILTER (WHERE kind IN ('tool_result','file_read')),
+                                         MIN(block_index)) AS failed
+                FROM blocks WHERE turn_id IN ({ids}) AND is_error GROUP BY turn_id
+            )
+            SELECT turn_id, block_index, kind, role, tool_name, is_error, preview_200c AS preview
+            FROM blocks LEFT JOIN failures USING (turn_id) WHERE turn_id IN ({ids})
+            AND (block_index < 4 OR block_index = failed) ORDER BY turn_id, block_index""",
+        (*owners, *owners),
+    )
+    for block in blocks:
+        row = owners[block["turn_id"]]
+        event = _event(block)
+        if row["id"] in copies or not _archived(row):
+            event["index"] = block["block_index"]
+            if event["is_error"]:
+                event["target"] = f"op:{block['turn_id']}:{block['block_index']}"
+        activity[row["id"]].append(event)
+    return activity
+
+
+def _preview(conn, repo, block):
+    body = (
+        repo.read_blob(block["blob_id"]).decode()
+        if block.get("blob_id")
+        else (resolve(conn, block) if block.get("id") else None) or block["preview"]
+    )
+    try:
+        content = json.loads(body)
+    except (ValueError, RecursionError):
+        content = body
+    content, _ = split_images(scrub(content), block["role"])
+    safe = scrub_text(content_text(content)).encode()
+    return {
+        "preview": safe[:PREVIEW_BYTES].decode(errors="ignore"),
+        "truncated": len(safe) > PREVIEW_BYTES,
+    }
+
+
+def operation_page(
+    conn,
+    row,
+    previous,
+    duplicate_id,
+    offset,
+    limit,
+    *,
+    target_index,
+    from_copy,
+    preview,
+):
+    turn_id = row["id"]
+    blocks = None
+    if (
+        _archived(row)
+        or duplicate_id
+        or (row["source"] == "proxy" and row["provider"] == "openai_responses")
+    ):
+        copy_positions = [] if from_copy else None
+        blocks = _event_blocks(
+            conn,
+            row,
+            previous,
+            duplicate_id,
+            full_text=preview,
+            copy_positions=copy_positions,
+        )
+        if target_index is not None and copy_positions is not None:
+            if target_index >= len(copy_positions):
+                return None, None
+            target_index = copy_positions[target_index]
+    if target_index is not None:
+        offset = target_index // limit * limit
+    if blocks is not None:
+        total = len(blocks)
+        blocks = blocks[offset : offset + limit]
+    else:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM blocks WHERE turn_id=?", (turn_id,)
+        ).fetchone()[0]
+        blocks = stored_blocks(
+            conn, [turn_id], limit=limit, offset=min(offset, total)
+        ).get(turn_id, [])
+    operations = []
+    for index, block in enumerate(blocks, offset):
+        op = _operation(block, turn_id, index)
+        op.update(_event(block))
+        if op["event"] == "op":
+            op["kind"] = "op"
+        op["label"] = op["tool"] or op["kind"]
+        if preview and index == target_index:
+            op.update(_preview(conn, Repository(conn), block))
+        operations.append(op)
+    return {
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "items": operations,
+    }, target_index
+
+
 def _span(node: dict, turns: list[dict]) -> None:
     metrics = Metrics()
     for turn in turns:
@@ -161,32 +338,12 @@ def _span(node: dict, turns: list[dict]) -> None:
     )
 
 
-def _read_origin(block: dict, operation: dict, reads: dict, repo: Repository) -> str | None:
-    path = block["target_path"]
-    if not path or REDACTED in path or block["replayed_event"]:
-        return None
-    if (
-        block["is_error"]
-        or block["read_unverified"]
-        or not block["content_hash"]
-        or not block["preview"]
-        or not block["direct_tokens"]
-    ):
-        reads.pop(path, None)
-        return None
-    identity = (block["content_hash"], block["tool_name"], block["args_hash"])
-    previous = reads.get(path)
-    if previous and previous[0] == identity and previous[1] >= block["last_seen_turn"]:
-        blob_id = block["read_blob_id"]
-        if blob_id and REDACTED.encode() in repo.read_blob(blob_id):
-            return None
-        return previous[2]
-    reads[path] = (identity, block["last_seen_turn"], operation["id"])
-    return None
-
-
 def trace_tree(
-    conn, burn: RunBurn, pairs: dict[int, int], copies: dict, waste_blocks: set[int],
+    conn,
+    burn: RunBurn,
+    pairs: dict[int, int],
+    copies: dict,
+    evidence: dict[int, list[dict]],
     catalog: PricingCatalog,
 ) -> tuple[dict, list[dict]]:
     problems = []
@@ -214,12 +371,14 @@ def trace_tree(
             per_turn[block.first_seen_turn].append(
                 dict(
                     asdict(block),
-                    waste=id(block) in waste_blocks,
+                    evidence=evidence.get(id(block), ()),
+                    waste=any(
+                        item["saved_tokens"] for item in evidence.get(id(block), ())
+                    ),
                     category=context_category(block),
                 )
             )
         previous = None
-        reads = {}
         sessions = {}
         for turn in session.turns:
             turn_id, index, stage = turn["id"], turn["turn_index"], turn["stage"]
@@ -228,8 +387,6 @@ def trace_tree(
                 turn["is_compaction"]
                 or (duplicate is not None and duplicate["is_compaction"])
             )
-            if compacted:
-                reads.clear()
             blocks = merge_blocks(
                 per_turn[index], capture_blocks.get(alias.get(turn_id), [])
             )
@@ -244,7 +401,14 @@ def trace_tree(
             for operation, block in zip(ops, blocks, strict=True):
                 if "category" in block:
                     if block["kind"] == "file_read":
-                        operation["repeat_of"] = _read_origin(block, operation, reads, repo)
+                        operation["repeat_of"] = next(
+                            (
+                                item["repeat_of"]
+                                for item in block["evidence"]
+                                if item["kind"] == "read"
+                            ),
+                            None,
+                        )
                     operation.update(
                         category=block["category"],
                         last_seen_turn=block["last_seen_turn"],
@@ -352,17 +516,5 @@ def payload_blocks(
         result.append(operation)
         if not previews:
             continue
-        body = (
-            repo.read_blob(block["blob_id"]).decode()
-            if block["blob_id"]
-            else (resolve(conn, block) if block.get("id") else None) or block["preview"]
-        )
-        try:
-            content = json.loads(body)
-        except (ValueError, RecursionError):
-            content = body
-        content, _ = split_images(scrub(content), block["role"])
-        safe = content_text(content)
-        operation["preview"] = bounded(safe)
-        operation["truncated"] = len(scrub_text(safe).encode()) > PREVIEW_BYTES
+        operation.update(_preview(conn, repo, block))
     return result

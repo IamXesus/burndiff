@@ -279,6 +279,7 @@ def test_consent(tmp_path, monkeypatch, enabled, available, status):
             assert time.monotonic() < deadline
             time.sleep(0.02)
         result = client.get("/api/outcomes").json()
+        assert client.get("/api/meta").json().get("has_outcomes", False) is (enabled and available)
         assert result["connection"] == {
             "sidecar": status,
             "producer": "unknown",

@@ -70,6 +70,8 @@ export interface Session {
 }
 
 export interface ToolOutputExplosionFinding {
+  high_share?: boolean;
+  large_direct?: boolean;
   stage: string;
   location: string;
   category?: string;
@@ -86,6 +88,8 @@ export interface ToolOutputExplosionFinding {
 }
 
 export interface FileRereadFinding {
+  exact_count?: number;
+  reasons?: Record<string, number>;
   target_path: string;
   count: number;
   post_compaction: boolean;
@@ -100,6 +104,8 @@ export interface FileRereadFinding {
 }
 
 export interface ThrashingLoopFinding {
+  duplicate_count?: number;
+  streak_length?: number;
   tool_name: string;
   count: number;
   repeated_args: boolean;
@@ -236,6 +242,65 @@ export type Resource<T> =
   | { status: "ready"; data: T }
   | { status: "error"; reason: "network" | "format" | number; retry: () => void };
 
+export interface ToolStats {
+  tool: string;
+  calls: number;
+  matched_results: number;
+  unmatched_results: number;
+  errors: number;
+  known_outcomes: number;
+  sized_results: number;
+  mean_tokens: number | null;
+  p95_tokens: number | null;
+  direct_tokens: number | null;
+  context_results: number;
+  context_tokens: number | null;
+  examples: { run_id: number; target: string; number: number; is_error: boolean;
+    tokens: number | null; status: "matched" | "missing" | "unmatched" }[];
+}
+
+export interface ToolProfile {
+  turns: number;
+  incomplete_turns: number;
+  items: ToolStats[];
+}
+
+export interface ContextTurn {
+  id: number;
+  number: number;
+  input_tokens: number | null;
+  source: "archive" | "reconstruction" | "unavailable";
+  usage_source: "provider" | "estimated" | "truncated";
+}
+
+export interface ContextBlock {
+  category: NonNullable<TraceNode["category"]>;
+  tool: string | null;
+  first: number;
+  last: number;
+  target: string;
+  change: "added" | "retained" | "removed";
+  direct_tokens: number | null;
+  repeat_tokens: number | null;
+  can_cap: boolean;
+}
+
+export interface TurnContext extends ContextTurn {
+  previous: ContextTurn | null;
+  compactions: ContextTurn[];
+  blocks: ContextBlock[];
+  cache: {
+    read: number | null;
+    write: number | null;
+    previous_read: number | null;
+    previous_write: number | null;
+    lost: number | null;
+    section: string | null;
+    confirmed: boolean;
+    reason: string | null;
+  };
+}
+
 function validRead(url: string, value: unknown): boolean {
   const path = url.split("?")[0];
   const list = Array.isArray;
@@ -246,6 +311,41 @@ function validRead(url: string, value: unknown): boolean {
   const runs = (items: unknown) => list(items) && items.every(run => typeof run?.label === "string" && list(run.run_ids));
   if (path === "/api/runs") return runs(value);
   if (!record(value)) return false;
+  const snapshot = (item: unknown) => record(item) && Object.values(item).every(field => field === null || typeof field === "string");
+  if (path === "/api/cohorts") {
+    const sample = (item: unknown) => record(item) && record(item.excluded) &&
+      [item.sessions, item.turns, item.priced, item.estimated, item.missing_project, item.missing_config,
+        item.excluded.filtered, item.excluded.missing, item.excluded.truncated].every(Number.isSafeInteger) &&
+      [item.known_usd, item.usd_per_session, item.tokens_per_session, item.turns_per_session].every(n => n === null || Number.isFinite(n));
+    const facets = value.facets;
+    return sample(value.a) && sample(value.b) && record(facets) && record(value.configs) && Object.values(value.configs).every(snapshot) &&
+      [facets.source, facets.model, facets.project, facets.config, value.warnings].every(items => list(items) && items.every(item => typeof item === "string")) &&
+      Number.isSafeInteger(value.overlap) && Number.isSafeInteger(value.copies) && typeof value.limited === "boolean";
+  }
+  if (path.endsWith("/context")) {
+    const size = (count: unknown) => count === null || Number.isSafeInteger(count);
+    const turn = (item: unknown) => record(item) && Number.isSafeInteger(item.id) && Number.isSafeInteger(item.number) &&
+      size(item.input_tokens) && ["archive", "reconstruction", "unavailable"].includes(String(item.source)) &&
+      ["provider", "estimated", "truncated"].includes(String(item.usage_source));
+    const cache = value.cache;
+    return turn(value) && (value.previous === null || turn(value.previous)) && list(value.compactions) && value.compactions.every(turn) &&
+      record(cache) && [cache.read, cache.write, cache.previous_read, cache.previous_write, cache.lost].every(size) &&
+      typeof cache.confirmed === "boolean" && (cache.reason === null || typeof cache.reason === "string") &&
+      (cache.section === null || typeof cache.section === "string") &&
+      list(value.blocks) && value.blocks.every((block: ContextBlock) => typeof block?.target === "string" && /^op:\d+:\d+$/.test(block.target) &&
+        ["instructions", "skills", "messages", "results", "tool_call", "tool_schema", "thinking", "image", "other"].includes(block.category) &&
+        ["added", "retained", "removed"].includes(block.change) && [block.first, block.last].every(Number.isSafeInteger) &&
+        [block.direct_tokens, block.repeat_tokens].every(size) && (block.tool === null || typeof block.tool === "string") && typeof block.can_cap === "boolean");
+  }
+  if (path === "/api/tools") return Number.isSafeInteger(value.turns) && Number.isSafeInteger(value.incomplete_turns) &&
+    list(value.items) && value.items.every((item: ToolStats) => typeof item?.tool === "string" &&
+      [item.calls, item.matched_results, item.unmatched_results, item.errors, item.known_outcomes,
+        item.sized_results, item.context_results].every(Number.isSafeInteger) &&
+      [item.mean_tokens, item.p95_tokens, item.direct_tokens, item.context_tokens].every(n => n === null || Number.isFinite(n)) &&
+      list(item.examples) && item.examples.length <= 5 && item.examples.every(example =>
+        Number.isSafeInteger(example?.run_id) && Number.isSafeInteger(example.number) &&
+        typeof example.target === "string" && /^op:\d+:\d+$/.test(example.target) && typeof example.is_error === "boolean" &&
+        (example.tokens === null || Number.isSafeInteger(example.tokens)) && ["matched", "missing", "unmatched"].includes(example.status)));
   if (path === "/api/outcomes") return record(value.connection) && typeof value.connection.sidecar === "string" &&
     typeof value.connection.producer === "string" && value.connection.direct === false && record(value.closed) && record(value.pending) && record(value.unknown) &&
     record(value.unlinked) && list(value.trees) && value.trees.every(tree => list(tree?.issues) && record(tree.returns) &&
@@ -254,13 +354,32 @@ function validRead(url: string, value: unknown): boolean {
   const problems = (items: unknown) => list(items) && items.every(item =>
     Number.isInteger(item?.run_id) && Number.isInteger(item.turn_id) && Number.isInteger(item.session_id) &&
     Number.isInteger(item.number) && typeof item.target === "string" && /^(turn:\d+|op:\d+:\d+)$/.test(item.target) &&
-    ["tool", "command", "provider", "cache", "estimate"].includes(item.kind) &&
+    problemKinds.includes(item.kind) && (item.reason == null || typeof item.reason === "string") &&
     (item.code == null || Number.isInteger(item.code)) && (item.tool == null || typeof item.tool === "string"));
   if (value.problems !== undefined && !problems(value.problems)) return false;
   if (value.problem_groups !== undefined && (!list(value.problem_groups) || !value.problem_groups.every(group =>
     Number.isSafeInteger(group?.events) && Number.isSafeInteger(group.runs) && group.events >= group.runs &&
     group.runs > 0 && problems(group.examples) && group.examples.length > 0))) return false;
   if (path === "/api/meta") return typeof value.has_runs === "boolean" && list(value.sources) && list(value.models);
+  if (path.endsWith("/summary")) return typeof value.label === "string" && list(value.sources) &&
+    value.sources.every(source => typeof source === "string") && Number.isSafeInteger(value.turns) &&
+    Number.isSafeInteger(value.total_tokens) && (value.cost_usd === null || typeof value.cost_usd === "number");
+  if (path.endsWith("/evidence")) {
+    const page = (data: Record<string, unknown>, rows: unknown) => Number.isSafeInteger(data.total) &&
+      Number.isSafeInteger(data.offset) && typeof data.limit === "number" && data.limit > 0 && data.limit <= 100 &&
+      list(rows) && rows.length <= data.limit && rows.every(node);
+    const event = (item: ReplayEvent) => record(item) && (item.event == null || typeof item.event === "string") &&
+      (item.target == null || (typeof item.target === "string" && /^op:\d+:\d+$/.test(item.target))) &&
+      (item.tool == null || typeof item.tool === "string") && (item.exit_code == null || Number.isInteger(item.exit_code));
+    return page(value, value.turns) && list(value.turns) && value.turns.every(turn =>
+      (turn.snapshot == null || snapshot(turn.snapshot)) &&
+      (turn.activity == null || (list(turn.activity) && turn.activity.every(event))) &&
+      (turn.status_code == null || Number.isInteger(turn.status_code))) &&
+      (value.target === null || typeof value.target === "string") &&
+      (value.operations === null || (record(value.operations) && page(value.operations, value.operations.items) &&
+        list(value.operations.items) && value.operations.items.every(item => event(item) &&
+          (item.preview == null || typeof item.preview === "string"))));
+  }
   if (path === "/api/overview") return record(value.totals) && typeof value.totals.runs === "number" &&
     list(value.timeseries) && value.timeseries.every(record) && runs(value.top_runs) && runs(value.problem_runs) && record(value.waste_summary);
   if (path.endsWith("/trace")) return node(value.root as TraceNode) && record(value.findings) &&
@@ -348,13 +467,23 @@ export interface RunSummary extends Run, UsageSummary {
 
 export interface DashboardMeta {
   local?: boolean;
+  has_outcomes?: boolean;
   has_runs: boolean;
   sources: string[];
   models: string[];
 }
 
+export const problemKinds = ["tool", "command", "provider", "cache", "estimate", "read", "loop", "output", "schema"] as const;
+
 export interface Problem {
-  kind: "tool" | "command" | "provider" | "cache" | "estimate";
+  kind: typeof problemKinds[number];
+  direct_tokens?: number;
+  saved_tokens?: number;
+  streak_length?: number;
+  duplicate_count?: number;
+  high_share?: boolean;
+  session_percent?: number;
+  repeat_of?: string | null;
   run_id: number;
   session_id: number;
   turn_id: number;
@@ -369,6 +498,7 @@ export interface Problem {
 export type ProblemGroup = { events: number; runs: number; examples: Problem[] };
 
 export interface Overview {
+  legacy_estimates?: boolean;
   problem_groups?: ProblemGroup[];
   problems?: Problem[];
   totals: UsageSummary & { runs: number };
@@ -415,6 +545,64 @@ export interface TraceNode {
   is_compaction?: boolean;
   from_exec?: boolean;
 }
+
+export interface ReplayEvent {
+  event?: string;
+  index?: number;
+  target?: string;
+  role?: string | null;
+  tool?: string | null;
+  exit_code?: number | null;
+  is_error?: boolean;
+}
+
+export interface ConfigSnapshot {
+  project?: string;
+  config: string | null;
+  model: string | null;
+  effort: string | null;
+  client?: string;
+  revision?: string;
+  instructions?: string;
+  skills?: string;
+  schemas?: string;
+}
+
+export interface Cohort {
+  sessions: number;
+  turns: number;
+  priced: number;
+  estimated: number;
+  missing_config: number;
+  missing_project: number;
+  excluded: { filtered: number; missing: number; truncated: number };
+  tokens_per_session: number | null;
+  turns_per_session: number | null;
+  usd_per_session: number | null;
+  known_usd: number | null;
+}
+
+export interface Cohorts {
+  a: Cohort;
+  b: Cohort;
+  copies: number;
+  overlap: number;
+  limited: boolean;
+  warnings: string[];
+  facets: Record<"source" | "model" | "project" | "config", string[]>;
+  configs: Record<string, ConfigSnapshot>;
+}
+
+export interface EvidencePage {
+  total: number;
+  offset: number;
+  limit: number;
+  turns: (TraceNode & { snapshot?: ConfigSnapshot; status_code?: number | null; cache_reason?: string | null; activity?: ReplayEvent[] })[];
+  target: string | null;
+  operations: (Pick<EvidencePage, "total" | "offset" | "limit"> & { items: (TraceNode & ReplayEvent & { truncated?: boolean })[] }) | null;
+}
+
+export type CompactRun = Pick<RunSummary, "id" | "label" | "sources" | "turns" | "total_tokens" | "cost_usd" | "cost_partial">;
 
 export interface Trace extends Run {
   problems?: Problem[];

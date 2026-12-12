@@ -21,6 +21,7 @@ from burndiff.analysis.quadratic import (
     group_workflow_runs,
     run_turn_pairs,
 )
+from burndiff.ir.configuration import CONFIG_SQL
 
 type Period = Literal["24h", "7d", "30d", "all"]
 
@@ -126,9 +127,11 @@ _SLICE_SQL = f"""
         WITH visible AS MATERIALIZED ({WORKFLOW_RUNS_SQL})
         SELECT r.id AS member_id, r.label, r.source_key, r.created_at,
                r.kandev_task_id, r.run_kind, r.label_priority, r.tags,
-               t.id, t.session_id, t.turn_index, t.timestamp, t.provider, t.model,
+               t.id, t.session_id, t.turn_index, t.timestamp, t.provider, t.model, t.is_compaction,
+               json_extract(t.meta_json, '$.request_truncated') AS request_truncated,
+               json_extract(t.meta_json, '$.response_truncated') AS response_truncated,
                t.input_tokens, t.cached_read_tokens, t.cache_write_tokens, t.output_tokens,
-               t.usage_source, t.cost_usd, t.cache_bust_confirmed,
+               t.usage_source, t.cost_usd, t.cache_bust_confirmed, {CONFIG_SQL},
                t.cache_bust_wasted_tokens, t.cache_bust_cost_usd, t.req_blob_id,
                {TURN_CONTEXT_SQL}, {TURN_IDENTITY_SQL}
         FROM visible AS r LEFT JOIN sessions AS s ON s.run_id = r.id
@@ -174,15 +177,7 @@ def period_cutoff(period: Period) -> datetime | None:
     )
 
 
-def read_slice(
-    conn: sqlite3.Connection,
-    catalog: PricingCatalog,
-    source: str | None,
-    model: str | None,
-    period: Period,
-    hide_noise: bool,
-    q: str = "",
-) -> tuple[list[RunSlice], dict[str, list[str]]]:
+def workflow_groups(conn):
     rows = conn.execute(
         f"{_SLICE_SQL} ORDER BY r.id, s.id, t.turn_index",
         (DEFAULT_STAGE,),
@@ -194,11 +189,24 @@ def read_slice(
             members[key] = dict(row, id=key)
         if row["id"] is not None:
             by_member[key].append(row)
+    for run in group_workflow_runs(members.values()):
+        rows = [row for key in run.run_ids for row in by_member[key]]
+        yield run, members[run.id]["created_at"], rows
+
+
+def read_slice(
+    conn: sqlite3.Connection,
+    catalog: PricingCatalog,
+    source: str | None,
+    model: str | None,
+    period: Period,
+    hide_noise: bool,
+    q: str = "",
+) -> tuple[list[RunSlice], dict[str, list[str]]]:
     cutoff = period_cutoff(period)
     slices = []
     sources, models = set(), set()
-    for run in group_workflow_runs(members.values()):
-        rows = [row for key in run.run_ids for row in by_member[key]]
+    for run, created_at, rows in workflow_groups(conn):
         canonical = canonical_turns(rows)
         if hide_noise and (run.run_kind == "background" or len(canonical) == 1):
             continue
@@ -243,11 +251,7 @@ def read_slice(
         if selected or (
             not canonical and not (source or model or cutoff or hide_noise)
         ):
-            slices.append(
-                RunSlice(
-                    run, selected, members[run.id]["created_at"], len(canonical) == 1
-                )
-            )
+            slices.append(RunSlice(run, selected, created_at, len(canonical) == 1))
     return slices, {"sources": sorted(sources), "models": sorted(models)}
 
 

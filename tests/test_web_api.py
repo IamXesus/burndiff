@@ -29,6 +29,551 @@ async def web_client(db):
 
 
 @pytest.mark.asyncio
+async def test_cohorts_observed_snapshots_utc_coverage_and_legacy_gaps(tmp_path):
+    from burndiff.importers.base import import_file
+
+    db = tmp_path / "cohorts.db"
+    path = tmp_path / "synthetic.jsonl"
+    records = [
+        {"type": "session_meta", "payload": {
+            "id": "example", "cwd": "/private/work", "cli_version": "1.2.3",
+            "git": {"repository_url": "https://sk-private@private/repo", "commit_hash": "a" * 40},
+            "base_instructions": {"text": "private instructions"},
+            "skills": [{"path": "/private/skill"}], "dynamic_tools": [{"name": "private"}],
+        }},
+        {"type": "turn_context", "payload": {"model": "gpt-4o", "effort": "high"}},
+        {"type": "token_usage_record", "timestamp": "2026-03-02T00:01:00+02:00",
+         "payload": {"usage": {"in": 100, "out": 20}}},
+        {"type": "turn_context", "payload": {"model": "gpt-4o", "skills": ["private revision"]}},
+        {"type": "token_usage_record", "timestamp": "2026-03-02T00:00:00Z",
+         "payload": {"usage": {"in": 300, "out": 20}}},
+    ]
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = import_file(repo, path).run_id
+        assert all("private" not in row[0] and len(row[0]) < 512
+                   for row in conn.execute("SELECT meta_json FROM turns"))
+        legacy = repo.upsert_run("claude", "old", "private")["id"]
+        repo.write_turns(legacy, [
+            Turn(Session(), 0, "anthropic", model="sk-private", usage=Usage(60)),
+            Turn(Session(), 1, "anthropic", usage=Usage(999, source="truncated")),
+        ])
+        repo.complete_run(legacy, 0)
+    async with web_client(db) as client:
+        evidence = (await client.get(f"/api/runs/{run}/evidence")).json()
+        first, second = [turn["snapshot"] for turn in evidence["turns"]]
+        assert first["client"] == "1.2.3" and first["revision"] == "a" * 40
+        assert first["project"].startswith("repo-")
+        assert first["effort"] == "high" and second["effort"] is None
+        assert first["instructions"] == second["instructions"]
+        assert first["schemas"] == second["schemas"]
+        assert first["skills"] != second["skills"] and first["config"] != second["config"]
+        response = await client.get("/api/cohorts", params={
+            "a_from": "2026-03-01", "a_to": "2026-03-01", "a_model": "gpt-4o",
+            "a_project": first["project"], "a_config": first["config"],
+        })
+        assert "private" not in response.text and "private" not in json.dumps(evidence)
+        result = response.json()
+        left, right = result["a"], result["b"]
+        assert left["tokens_per_session"] == 120 and left["sessions"] == 1
+        assert left["excluded"] == {"filtered": 1, "missing": 2, "truncated": 0}
+        assert left["usd_per_session"] == pytest.approx(0.00045)
+        assert right["tokens_per_session"] == 250 and right["turns_per_session"] == 1.5
+        assert right["priced"] == 2 and right["turns"] == 3 and right["sessions"] == 2
+        assert right["known_usd"] == pytest.approx(0.0014) and right["usd_per_session"] is None
+        assert right["excluded"]["truncated"] == 1 and right["missing_config"] == 1
+        assert result["overlap"] == 1
+        assert {"small", "overlap", "metadata", "pricing", "sources", "models"} <= set(result["warnings"])
+        empty = (await client.get("/api/cohorts?b_config=absent")).json()["b"]
+        assert empty["sessions"] == 0 and empty["tokens_per_session"] is None
+        assert empty["known_usd"] is None and empty["excluded"]["missing"] == 2
+        assert (await client.get("/api/cohorts?a_from=2026-02-02&a_to=2026-02-01")).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_context_import_gaps_unknown_sizes_and_compaction(tmp_path, monkeypatch):
+    db = tmp_path / "context.db"
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("codex", "profile", "private-label")["id"]
+        repo.write_turns(
+            run,
+            [
+                Turn(
+                    Session(),
+                    0,
+                    "openai",
+                    usage=Usage(2000, 0, 1400, 100),
+                    blocks=[
+                        Block("msg", "private-text", "system", token_count=12),
+                        Block(
+                            "file_read",
+                            "private",
+                            target_path="private/SKILL.md",
+                            token_count=30,
+                        ),
+                        Block("msg", "private-unknown"),
+                    ],
+                ),
+                Turn(
+                    Session(),
+                    2,
+                    "openai",
+                    usage=Usage(2100, 0, 100),
+                    cache_bust_confirmed=True,
+                    cache_bust_wasted_tokens=1400,
+                    cache_bust_reason="private-reason",
+                    cache_bust_diff="private-diff",
+                    cache_bust_jsonpath="tools[0].private",
+                    blocks=[Block("tool_result", "", token_count=0)],
+                ),
+                Turn(
+                    Session(),
+                    3,
+                    "openai",
+                    usage=Usage(source="truncated"),
+                    is_compaction=True,
+                    blocks=[Block("msg", "private-after", token_count=8)],
+                ),
+                Turn(
+                    Session("another"), 0, "openai", usage=Usage(19, source="estimated")
+                ),
+            ],
+        )
+        repo.complete_run(run, 0)
+        conn.execute(
+            "UPDATE blocks SET token_count=NULL WHERE turn_id=1 AND block_index=2"
+        )
+        conn.commit()
+    monkeypatch.setattr(
+        Repository, "read_blob", lambda *_: pytest.fail("opened imported payload")
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=web.create_app(db)), base_url="http://local"
+    ) as client:
+        base = f"/api/runs/{run}/context?turn_id="
+        response = await client.get(base + "2")
+        assert "private" not in response.text and "preview" not in response.text
+        data = response.json()
+        assert (
+            data["source"] == "reconstruction"
+            and data["previous"]["input_tokens"] == 2000
+        )
+        assert data["cache"] == {
+            "read": 100,
+            "write": 0,
+            "previous_read": 1400,
+            "previous_write": 100,
+            "confirmed": True,
+            "lost": 1400,
+            "reason": None,
+            "section": "tools",
+        }
+        assert [
+            (
+                item["category"],
+                item["first"],
+                item["last"],
+                item["direct_tokens"],
+                item["repeat_tokens"],
+                item["change"],
+            )
+            for item in data["blocks"]
+        ] == [
+            ("instructions", 1, 3, 12, 12, "retained"),
+            ("skills", 1, 3, 30, 30, "retained"),
+            ("messages", 1, 3, None, None, "retained"),
+            ("results", 3, 3, 0, 0, "added"),
+        ]
+        compact = (await client.get(base + "3")).json()
+        assert compact["compactions"][0]["id"] == 3
+        assert compact["input_tokens"] is compact["cache"]["read"] is None
+        assert [item["change"] for item in compact["blocks"]] == ["removed"] * 4 + [
+            "added"
+        ]
+        separate = (await client.get(base + "4")).json()
+        assert separate["previous"] is separate["cache"]["read"] is None
+        assert separate["blocks"] == [] and separate["input_tokens"] == 19
+        assert (await client.get(base + "99")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_tools_scoped_sizes_outcomes_and_private_examples(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    db = tmp_path / "tools.db"
+    now = datetime.now(UTC)
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("codex", "profile", "private-label")["id"]
+        blocks = [Block("msg", "private-message") for _ in range(6)]
+        for size in [*range(1, 20), 200]:
+            args = {"private-arg": size}
+            blocks.extend(
+                [
+                    Block(
+                        "tool_call",
+                        args,
+                        tool_name="read_file",
+                        args=args,
+                        is_error=size == 1,
+                    ),
+                    Block(
+                        "file_read",
+                        "private-result",
+                        tool_name="read_file",
+                        args=args,
+                        token_count=size,
+                        is_error=size == 1,
+                    ),
+                ]
+            )
+        blocks.extend(
+            [
+                Block("tool_call", "private-call", tool_name="read_file"),
+                Block(
+                    "tool_call", "private-call", tool_name="read_file", is_error=True
+                ),
+                Block("tool_call", "private-call", tool_name="private-name"),
+                Block("tool_call", "private-call"),
+            ]
+        )
+        repo.write_turns(
+            run,
+            [
+                Turn(
+                    Session(),
+                    0,
+                    "openai",
+                    model="a",
+                    timestamp=now.isoformat(),
+                    usage=Usage(),
+                    blocks=blocks,
+                ),
+                Turn(
+                    Session(),
+                    1,
+                    "openai",
+                    model="b",
+                    timestamp=now.isoformat(),
+                    usage=Usage(),
+                    blocks=[Block("msg", "private-message")],
+                ),
+                Turn(
+                    Session(),
+                    2,
+                    "openai",
+                    model="a",
+                    is_compaction=True,
+                    usage=Usage(source="truncated"),
+                    timestamp=(now - timedelta(days=2)).isoformat(),
+                ),
+                Turn(
+                    Session("another"),
+                    0,
+                    "openai",
+                    model="b",
+                    usage=Usage(),
+                    blocks=[
+                        Block(
+                            "tool_result",
+                            "private-result",
+                            tool_name="read_file",
+                            is_error=True,
+                        )
+                    ],
+                ),
+            ],
+        )
+        repo.complete_run(run, 0)
+        noise = repo.upsert_run("codex", "noise", "noise")["id"]
+        repo.write_turns(
+            noise,
+            [
+                Turn(
+                    Session(),
+                    0,
+                    "openai",
+                    usage=Usage(),
+                    blocks=[Block("tool_call", "private", tool_name="Write")],
+                )
+            ],
+        )
+        repo.complete_run(noise, 0)
+        conn.execute("UPDATE blocks SET token_count=NULL WHERE kind='tool_result'")
+        conn.commit()
+    monkeypatch.setattr(
+        Repository, "read_blob", lambda *_: pytest.fail("opened import")
+    )
+    monkeypatch.setattr(
+        "burndiff.web.api.analyze_run", lambda *_: pytest.fail("full trace")
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=web.create_app(db)), base_url="http://local"
+    ) as client:
+        response = await client.get("/api/tools")
+        assert "private" not in response.text
+        data = response.json()
+        assert (data["turns"], data["incomplete_turns"]) == (4, 1)
+        read, *rest = data["items"]
+        assert {item["tool"] for item in rest} == {"other", "unknown"}
+        assert read == {
+            "tool": "read_file",
+            "calls": 22,
+            "matched_results": 20,
+            "errors": 2,
+            "known_outcomes": 21,
+            "unmatched_results": 1,
+            "sized_results": 20,
+            "mean_tokens": 19.5,
+            "p95_tokens": 19,
+            "direct_tokens": 390,
+            "context_results": 20,
+            "context_tokens": 780,
+            "examples": read["examples"],
+        }
+        assert len(read["examples"]) == 5
+        example = read["examples"][0]
+        assert example == {
+            "run_id": run,
+            "target": "op:1:7",
+            "number": 1,
+            "status": "matched",
+            "is_error": True,
+            "tokens": 1,
+        }
+        page = (
+            await client.get(f"/api/runs/{run}/evidence?target=op:1:7&limit=1")
+        ).json()
+        assert page["operations"]["items"][0]["event"] == "file_read"
+        filtered = (
+            await client.get("/api/tools?model=a&source=codex&period=24h")
+        ).json()
+        assert filtered["turns"] == 1 and filtered["items"][0]["context_tokens"] == 390
+        unmatched = (await client.get("/api/tools?model=b")).json()["items"][0]
+        assert unmatched["unmatched_results"] == 1 and unmatched["known_outcomes"] == 0
+        assert unmatched["direct_tokens"] is unmatched["p95_tokens"] is None
+        assert (await client.get("/api/tools?source=proxy")).json()["items"] == []
+        assert (await client.get("/api/tools?hide_noise=false")).json()["turns"] == 5
+        assert (await client.get("/api/tools?period=bad")).status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "capture_response,early_result", [(True, False), (False, False), (True, True)]
+)
+async def test_tools_archive_history_copy_and_exact_replay(
+    tmp_path, capture_response, early_result
+):
+    from burndiff.analysis.prompt import prompt_blocks
+
+    db = tmp_path / "tools.db"
+    meta = {"kandev_task_id": "task-fixture"}
+    args = {"cmd": "private-command"}
+    call = {
+        "type": "function_call",
+        "name": "exec_command",
+        "arguments": args,
+        "call_id": "private-id",
+    }
+    result = {
+        "type": "function_call_output",
+        "call_id": "private-id",
+        "output": "Process exited with code 1",
+    }
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        proxy = repo.upsert_run("proxy", "proxy", "private", meta=meta)["id"]
+        codex = repo.upsert_run("codex", "copy", "private", meta=meta)["id"]
+        intro = {"role": "user", "content": "private-intro"}
+        for index in range(4):
+            history = [intro] if index == 0 else [intro, call, result]
+            repo.write_turns(
+                proxy,
+                [
+                    Turn(
+                        Session(),
+                        index,
+                        "openai_responses",
+                        model="canonical",
+                        usage=Usage(),
+                        source_turn_id=f"resp_{index}",
+                        req_blob_id=repo.store_blob({"input": history}),
+                        is_compaction=index == 3,
+                        blocks=[Block("response", {"output": [call]})]
+                        if index == 0 and capture_response
+                        else [],
+                    )
+                ],
+            )
+        imported = [
+            block
+            for _, block in prompt_blocks("openai_responses", {"input": [call, result]})
+        ]
+        copies = [imported, []] if early_result else [[block] for block in imported]
+        repo.write_turns(
+            codex,
+            [
+                Turn(
+                    Session(),
+                    index,
+                    "openai",
+                    model="copy",
+                    usage=Usage(),
+                    meta={"provider_response_id": f"resp_{index}"},
+                    blocks=copies[index],
+                )
+                for index in range(2)
+            ],
+        )
+        repo.complete_run(codex, 0)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=web.create_app(db)), base_url="http://local"
+    ) as client:
+        response = await client.get("/api/tools")
+        assert "private" not in response.text
+        data = response.json()
+        assert data["turns"] == 4
+        (item,) = data["items"]
+        assert (
+            item["calls"]
+            == item["errors"]
+            == item["matched_results"]
+            == item["known_outcomes"]
+            == 1
+        )
+        assert item["unmatched_results"] == 0
+        assert item["context_tokens"] == 3 * item["direct_tokens"] > 0
+        target = item["examples"][0]["target"]
+        page = (
+            await client.get(f"/api/runs/{proxy}/evidence?target={target}&limit=1")
+        ).json()
+        assert page["target"] == target == ("op:1:2" if early_result else "op:2:1")
+        (operation,) = page["operations"]["items"]
+        assert operation["tool"] == "exec_command" and operation["exit_code"] == 1
+        assert "preview" not in operation
+        paired = (await client.get("/api/tools?source=codex&model=canonical")).json()
+        assert (
+            paired["turns"] == 2
+            and paired["items"][0]["context_tokens"] == item["direct_tokens"]
+        )
+        assert (await client.get("/api/tools?model=copy")).json()["turns"] == 0
+        context = await client.get(f"/api/runs/{codex}/context?turn_id=6")
+        assert "private" not in context.text and "event_key" not in context.text
+        snapshot = context.json()
+        assert snapshot["id"] == 2 and snapshot["source"] == "archive"
+        assert [
+            (entry["target"], entry["change"], entry["last"])
+            for entry in snapshot["blocks"]
+        ] == [
+            ("op:1:0", "retained", 3),
+            ("op:2:0", "added", 3),
+            ("op:2:1", "added", 3),
+        ]
+        output = snapshot["blocks"][-1]
+        assert (
+            output["repeat_tokens"] == output["direct_tokens"] > 0
+            and not output["can_cap"]
+        )
+        initial = (await client.get(f"/api/runs/{proxy}/context?turn_id=1")).json()
+        assert initial["blocks"] == [dict(snapshot["blocks"][0], change="added")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished", [False, True])
+async def test_tools_distinguish_retries_with_identical_arguments(tmp_path, finished):
+    db = tmp_path / "retries.db"
+
+    def call(key):
+        return {
+            "type": "function_call",
+            "name": "exec_command",
+            "arguments": {"cmd": "echo same"},
+            "call_id": key,
+        }
+
+    def result(key, status):
+        return {
+            "type": "function_call_output",
+            "call_id": key,
+            "output": f"Process exited with code {status}",
+        }
+
+    history = [{"role": "user", "content": "check"}]
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("proxy", "retries", "Retries")["id"]
+        for index, key in enumerate(["private-one", "private-two", None]):
+            repo.write_turns(
+                run,
+                [
+                    Turn(
+                        Session(),
+                        index,
+                        "openai_responses",
+                        usage=Usage(),
+                        source_turn_id=f"resp_{index}",
+                        req_blob_id=repo.store_blob({"input": history}),
+                        blocks=[Block("response", {"output": [call(key)]})]
+                        if key
+                        else [],
+                    )
+                ],
+            )
+            if not key or (index == 1 and not finished):
+                break
+            history.extend([call(key), result(key, 1 - index)])
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=web.create_app(db)), base_url="http://local"
+    ) as client:
+        response = await client.get("/api/tools")
+        assert "private-" not in response.text and "echo same" not in response.text
+        (item,) = response.json()["items"]
+        assert (item["calls"], item["errors"]) == (2, 1)
+        assert (
+            item["known_outcomes"] == item["matched_results"] == (2 if finished else 1)
+        )
+        assert item["unmatched_results"] == 0
+        expected = [
+            ("op:2:1", "matched", True),
+            ("op:3:1", "matched", False) if finished else ("op:2:2", "missing", False),
+        ]
+        assert [
+            (example["target"], example["status"], example["is_error"])
+            for example in item["examples"]
+        ] == expected
+        base = f"/api/runs/{run}"
+        if finished:
+            context = await client.get(base + "/context?turn_id=3")
+            assert "private-" not in context.text and "echo same" not in context.text
+            assert [
+                entry["target"]
+                for entry in context.json()["blocks"]
+                if entry["category"] == "tool_call"
+            ] == ["op:2:0", "op:3:0"]
+        waterfall = await client.get(base + "/trace")
+        assert "private-" not in waterfall.text
+        turns = waterfall.json()["root"]["children"][0]["children"][0]["children"]
+        assert [(op["id"], op["is_error"]) for op in turns[1]["children"]] == [
+            ("op:2:0", True),
+            ("op:2:1", True),
+            ("op:2:2", False),
+        ]
+        for target, status, failed in expected:
+            replay = await client.get(base + f"/evidence?limit=1&target={target}")
+            assert "private-" not in replay.text
+            page = replay.json()
+            (operation,) = page["operations"]["items"]
+            assert operation["id"] == page["target"] == target
+            assert operation["is_error"] is failed
+            assert operation["event"] == (
+                "tool_call" if status == "missing" else "tool_result"
+            )
+
+
+@pytest.mark.asyncio
 async def test_hide_noise_filters_background_and_single_turn_runs(tmp_path):
     db = tmp_path / "noise.db"
     with closing(connect(db)) as conn:
@@ -324,8 +869,8 @@ async def test_problems_link_to_safe_evidence_and_respect_filters(tmp_path):
         ).json()
         assert len(metadata["blocks"]) == 3
         assert "private-" not in json.dumps(metadata)
-    assert [item["kind"] for item in overview] == ["command", "tool", "cache"]
-    command, unknown, cache = overview
+    assert [item["kind"] for item in overview] == ["command", "tool", "cache", "output"]
+    command, unknown, cache, output = overview
     assert command["code"] == 7 and command["tool"] == "exec_command"
     assert unknown["code"] is None and unknown["tool"] is None
     assert cache["reason"] is None and cache["tokens"] == 50
@@ -333,10 +878,15 @@ async def test_problems_link_to_safe_evidence_and_respect_filters(tmp_path):
     assert scoped["problem_groups"] == [
         {"events": 1, "runs": 1, "examples": [item]} for item in filtered
     ]
-    assert trace["problems"] == overview
-    assert "private-" not in json.dumps(overview)
+    assert trace["problems"][:-1] == overview
+    command_output = trace["problems"][-1]
+    assert command_output["kind"] == "output"
+    for item in (output, command_output):
+        assert item["reason"] == "high_share" and item["saved_tokens"] == 0
+    assert "private-" not in json.dumps(trace["problems"])
     turns = trace["root"]["children"][0]["children"][0]["children"]
     instructions, skill, result = turns[0]["children"]
+    assert output["target"] == skill["id"] and command_output["target"] == result["id"]
     assert command["target"] == result["id"] and result["is_error"]
     assert "preview" not in result and "preview" not in instructions
     assert instructions["category"] == "instructions" and skill["category"] == "skills"
@@ -370,6 +920,15 @@ async def test_trace_proves_reads_only_within_live_context(tmp_path):
     turns = trace["root"]["children"][0]["children"][0]["children"]
     ops = [turn["children"][-1] for turn in turns]
     assert [op["repeat_of"] for op in ops] == [None, ops[0]["id"], *([None] * 6)]
+    (finding,) = trace["findings"]["file_reread"]
+    assert finding["count"] == 8 and finding["exact_count"] == 1
+    assert finding["reasons"] == {
+        "exact_read": 1,
+        "changed_content": 3,
+        "after_compaction": 1,
+        "same_path": 2,
+    }
+    assert finding["saved_tokens"] == ops[1]["direct_tokens"] * 2
     assert all("content_hash" not in op for op in ops)
     assert turns[0]["input_rates"] is None and turns[0]["cost_usd"] is None
     assert turns[0]["cached_read_tokens"] == 40 and turns[0]["cache_write_tokens"] == 10
@@ -383,8 +942,18 @@ async def test_demo_api_reports_only_confirmed_cache_busts(tmp_path):
 
     async with web_client(db) as client:
         highlights = (await client.get("/api/overview")).json()["problems"]
-        assert [item["kind"] for item in highlights] == ["command", "cache", "estimate"]
+        assert [item["kind"] for item in highlights] == [
+            "command",
+            "cache",
+            "output",
+            "read",
+            "schema",
+            "loop",
+        ]
         assert highlights[0]["code"] == 1
+        loop = highlights[-1]
+        assert loop["reason"] == "duplicate_args"
+        assert (loop["duplicate_count"], loop["streak_length"]) == (2, 3)
         assert (await client.get("/")).status_code == 200
         runs = (await client.get("/api/runs")).json()
         assert {run["version"]: run["id"] for run in runs} == ids
@@ -422,6 +991,20 @@ async def test_demo_api_reports_only_confirmed_cache_busts(tmp_path):
         assert diff["cache_bust_diff"].startswith("--- previous\n+++ current\n")
         assert diff["cache_bust_wasted_tokens"] > 0
         assert diff["cache_bust_cost_usd"] > 0
+        context_url = f"/api/runs/{ids['v1']}/context?turn_id="
+        context = (await client.get(context_url + str(confirmed[0]["id"]))).json()
+        assert context["cache"]["section"] == "tools"
+        assert context["cache"]["lost"] == diff["cache_bust_wasted_tokens"]
+        assert any(block["category"] == "tool_schema" for block in context["blocks"])
+        drift_context = (await client.get(context_url + str(drift["id"]))).json()
+        assert (
+            not drift_context["cache"]["confirmed"]
+            and drift_context["cache"]["lost"] is None
+        )
+        assert drift_context["cache"]["reason"] == "prefix_drift_unconfirmed"
+        assert (
+            await client.get(f"/api/runs/{ids['v2']}/context?turn_id={drift['id']}")
+        ).status_code == 404
 
         missing = next(
             turn
@@ -797,7 +1380,7 @@ async def test_legacy_null_costs_and_zero_live_repricing_across_reports(
                 1900,
                 [
                     Block("file_read", "a" * 1000, target_path="data/example.txt"),
-                    Block("file_read", "b" * 1000, target_path="data/example.txt"),
+                    Block("file_read", "a" * 1000, target_path="data/example.txt"),
                     Block("msg", "s" * 100, role="system"),
                     Block("msg", "u" * 100, role="user"),
                 ],
@@ -998,7 +1581,7 @@ async def test_overview_waste_deduplicates_intersecting_findings_on_selected_tur
                         ),
                         Block(
                             "file_read",
-                            "second",
+                            "first",
                             target_path="fixtures/data.txt",
                             token_count=2000,
                         ),
@@ -1110,7 +1693,8 @@ async def test_dashboard_and_trace_count_confirmed_pairs_once_and_keep_legacy_co
                     model="gpt-5.2",
                     timestamp=now.isoformat(),
                     usage=Usage(2501, 10),
-                    meta={"provider_response_id": "resp_1", "turn_id": "ctx_1"},
+                    meta={"provider_response_id": "resp_1", "turn_id": "ctx_1",
+                          "config_v1": {"client": "1.2.3", "project": "repo-" + "b" * 24}},
                     blocks=[
                         Block(
                             "tool_call",
@@ -1152,8 +1736,17 @@ async def test_dashboard_and_trace_count_confirmed_pairs_once_and_keep_legacy_co
             ],
         )
         repo.complete_run(codex, 0)
+        duplicate_id = conn.execute(
+            "SELECT id FROM turns WHERE source_turn_id='resp_1' AND req_blob_id IS NULL"
+        ).fetchone()[0]
 
     async with web_client(db) as client:
+        cohorts = (await client.get("/api/cohorts", params={
+            "a_source": "codex", "a_project": "repo-" + "b" * 24, "b_source": "proxy",
+        })).json()
+        assert cohorts["copies"] == 1 and cohorts["overlap"] == 1
+        assert cohorts["a"]["turns"] == 1 and cohorts["a"]["tokens_per_session"] == 2510
+        assert cohorts["b"]["turns"] == 2 and cohorts["b"]["tokens_per_session"] == 5020
         for prices in (
             {"input": 1, "cached_read": 0.1, "output": 1},
             {"input": 0, "cached_read": 0, "output": 0},
@@ -1212,8 +1805,66 @@ async def test_dashboard_and_trace_count_confirmed_pairs_once_and_keep_legacy_co
         failure = overview["problems"][0]
         assert failure == profile["problems"][0]
         assert failure["kind"] == "tool" and failure["turn_id"] == matched["turn_id"]
-        assert failure["target"] == next(node["id"] for node in matched["children"] if node["is_error"])
+        assert failure["target"] == next(
+            node["id"] for node in matched["children"] if node["is_error"]
+        )
         assert any(node["kind"] == "mcp" for node in matched["children"])
+        summary = (await client.get(f"/api/runs/{codex}/summary")).json()
+        assert (
+            summary["turns"] == 4 and summary["total_tokens"] == trace["total_tokens"]
+        )
+        assert summary["cost_partial"] and summary["cost_usd"] == trace["cost_usd"]
+        page = (
+            await client.get(
+                f"/api/runs/{codex}/evidence",
+                params={"target": failure["target"], "limit": 1},
+            )
+        ).json()
+        assert page["total"] == 4 and page["turns"][0]["id"] == matched["id"]
+        assert page["offset"] == 1 and page["turns"][0]["is_error"]
+        first = (await client.get(f"/api/runs/{codex}/evidence?limit=1")).json()
+        assert first["turns"][0]["id"] == legacy["id"]
+        duplicate = (
+            await client.get(
+                f"/api/runs/{codex}/evidence?limit=1&target=turn:{duplicate_id}"
+            )
+        ).json()
+        assert duplicate["target"] == matched["id"] and duplicate["offset"] == 1
+        alias = (
+            await client.get(
+                f"/api/runs/{codex}/evidence?limit=1&target=op:{duplicate_id}:0&preview=true"
+            )
+        ).json()
+        assert alias["target"] == failure["target"]
+        exported = (await client.get(
+            f"/api/runs/{codex}/evidence/export?target=op:{duplicate_id}:0"
+        )).json()
+        assert exported["scope"]["target"] == failure["target"]
+        assert exported["provenance"]["paired_copy"] is True
+        assert exported["provenance"]["source"] == "proxy"
+        assert exported["operations"][0]["tool"] is None
+        assert alias["operations"]["items"][0]["kind"] == "mcp"
+        (operation,) = page["operations"]["items"]
+        assert (
+            operation["id"] == failure["target"]
+            and operation["kind"] == "mcp"
+            and operation["is_error"]
+        )
+        assert "test-secret" not in json.dumps(
+            page
+        ) and "kandev:list_tasks" not in json.dumps(page)
+        replay = (
+            await client.get(
+                f"/api/runs/{codex}/evidence",
+                params={"target": failure["target"], "preview": True},
+            )
+        ).json()
+        [selected] = [op for op in replay["operations"]["items"] if "preview" in op]
+        assert selected["id"] == failure["target"] and selected["truncated"]
+        assert len(selected["preview"].encode()) <= 16_384
+        assert "[REDACTED]" in selected["preview"] and "test-secret" not in json.dumps(
+            replay
+        )
         assert any(node["kind"] == "file_read" for node in legacy["children"])
         assert any(
             node["kind"] == "thinking" for turn in turns for node in turn["children"]
@@ -1244,6 +1895,229 @@ async def test_dashboard_and_trace_count_confirmed_pairs_once_and_keep_legacy_co
         )
         assert (await client.get("/api/runs", params={"q": "no match"})).json() == []
         assert (await client.get("/api/turns/9999/detail")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_bounded_pages_jump_without_analysis_or_replaying_history(
+    tmp_path, monkeypatch
+):
+    db = tmp_path / "pages.db"
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("proxy", "archive", "Synthetic")["id"]
+        messages = []
+        for index in range(7):
+            messages.extend(
+                {"role": "user", "content": f"private-{index}-{position}"}
+                for position in range(5)
+            )
+            repo.write_turns(
+                run,
+                [
+                    Turn(
+                        Session(),
+                        index,
+                        "openai_chat",
+                        usage=Usage(100, 8),
+                        req_blob_id=repo.store_blob({"messages": messages}),
+                    )
+                ],
+            )
+    base = f"/api/runs/{run}"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=web.create_app(db)), base_url="http://local"
+    ) as client:
+        trace = (await client.get(base + "/trace")).json()
+        last = trace["root"]["children"][0]["children"][0]["children"][-1]
+        target = last["children"][-1]["id"]
+        reads = []
+        read = Repository.read_blob
+
+        def observe(repo, blob):
+            reads.append(blob)
+            return read(repo, blob)
+
+        monkeypatch.setattr(Repository, "read_blob", observe)
+        monkeypatch.setattr(
+            "burndiff.web.api.analyze_run",
+            lambda *a, **kw: pytest.fail("full analysis"),
+        )
+        monkeypatch.setattr(
+            "burndiff.web.api.trace_tree", lambda *a, **kw: pytest.fail("full trace")
+        )
+        summary = (await client.get(base + "/summary")).json()
+        assert summary["turns"] == 7 and summary["total_tokens"] == 756
+        assert "root" not in summary and "findings" not in summary
+        page = (await client.get(base + "/evidence?limit=2&offset=2")).json()
+        assert [turn["turn_index"] for turn in page["turns"]] == [2, 3]
+        assert page["operations"] is None and not reads
+        jump = (
+            await client.get(base + "/evidence", params={"limit": 2, "target": target})
+        ).json()
+        assert len(reads) == 2 and jump["offset"] == 6 and jump["target"] == target
+        assert jump["operations"]["total"] == 5 and jump["operations"]["offset"] == 4
+        assert [item["id"] for item in jump["operations"]["items"]] == [target]
+        assert "private-" not in json.dumps(jump)
+        preview = (
+            await client.get(
+                base + "/evidence", params={"target": target, "preview": True}
+            )
+        ).json()
+        assert [
+            op["preview"] for op in preview["operations"]["items"] if "preview" in op
+        ] == ["private-6-4"]
+        for query in ("limit=0", "limit=101", "offset=-1", "target=x"):
+            assert (await client.get(base + "/evidence?" + query)).status_code == 422
+        for invalid in ("turn:999", f"op:{last['turn_id']}:5"):
+            assert (
+                await client.get(base + "/evidence?target=" + invalid)
+            ).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_selected_evidence_export_is_bounded_and_content_free(tmp_path):
+    db = tmp_path / "export.db"
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("codex", "private-key", "private-label")["id"]
+        repo.write_turns(run, [Turn(
+            Session("private-session"), 0, "private-provider", model="private-model",
+            source_turn_id="private-turn", usage=Usage(100, 8, source="truncated"),
+            meta={"provider_response_id": "private-id", "tags": {"stage": "private-stage"}},
+            blocks=[Block("msg", "private-prompt", "user", token_count=4),
+                    Block("tool_call", "private-command", tool_name="private-tool",
+                          target_path="/private-path", args={"key": "private-secret"}, token_count=3)]
+            + [Block("tool_result", "private-output", tool_name="exec_command",
+                     token_count=12, is_error=True) for _ in range(32)],
+        )])
+        repo.complete_run(run, 0)
+    async with web_client(db) as client:
+        assert not (await client.get("/api/meta")).json().get("has_outcomes")
+        path = f"/api/runs/{run}/evidence/export"
+        response = await client.get(path + "?target=turn:1&preview=true&limit=100")
+        assert response.status_code == 200 and len(response.content) < 8192
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["content-disposition"].startswith("attachment;")
+        assert "private-" not in response.text
+        data = response.json()
+        assert data["schema_version"] == 1
+        assert data["scope"] == {"run_id": run, "session_id": 1, "turn_id": 1, "target": "turn:1"}
+        assert data["turn"]["total_tokens"] is None
+        assert data["provenance"] == {"source": "codex", "usage": "truncated", "paired_copy": False}
+        assert data["coverage"] == {
+            "run_turns": 1, "turn_operations": 34, "offset": 0,
+            "included": 30, "sized": 30, "omitted": 4,
+        }
+        assert len(data["operations"]) == 30 and data["operations"][1]["tool"] is None
+        single = (await client.get(path + "?target=op:1:33")).json()
+        assert single["coverage"]["offset"] == 33 and single["coverage"]["omitted"] == 33
+        assert single["operations"] == [{
+            "id": "op:1:33", "event": "tool_result", "tool": "exec_command",
+            "exit_code": None, "direct_tokens": 12, "error_observed": True,
+        }]
+        assert (await client.get(path)).status_code == 422
+        assert (await client.get(path + "?target=op:1:34")).status_code == 404
+        assert (await client.get(path + "?target=turn:2")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_replay_orders_sessions_and_previews_only_the_requested_event(tmp_path):
+    db = tmp_path / "replay.db"
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("codex", "synthetic", "Fixture")["id"]
+        repo.write_turns(
+            run,
+            [
+                Turn(
+                    Session("plan"),
+                    0,
+                    "openai",
+                    timestamp="2026-03-01T10:00:00Z",
+                    meta={"tags": {"stage": "plan"}, "status_code": 429},
+                    usage=Usage(),
+                ),
+                Turn(
+                    Session("review"),
+                    0,
+                    "openai",
+                    timestamp="2026-03-01T11:00:00+02:00",
+                    meta={"tags": {"stage": "review"}, "latency_ms": 0},
+                    usage=Usage(),
+                    blocks=[
+                        Block("msg", "private-message", "user"),
+                        Block("tool_call", "private-command", tool_name="exec_command"),
+                        Block(
+                            "tool_result",
+                            "Process exited with code 0",
+                            tool_name="exec_command",
+                        ),
+                        Block("msg", "private-response", "assistant"),
+                        Block(
+                            "tool_call", "private-arguments", tool_name="private-tool"
+                        ),
+                        Block(
+                            "tool_result",
+                            "Process exited with code 7\nOutput:\nBearer synthetic-secret",
+                            tool_name="exec_command",
+                            is_error=True,
+                        ),
+                    ],
+                ),
+                Turn(
+                    Session("plan"),
+                    1,
+                    "openai",
+                    timestamp="invalid",
+                    usage=Usage(),
+                    is_compaction=True,
+                    blocks=[Block("tool_result", "private-output", is_error=True)],
+                ),
+            ],
+        )
+        repo.complete_run(run, 0)
+    base = f"/api/runs/{run}/evidence"
+    async with web_client(db) as client:
+        page = (await client.get(base)).json()
+        review, plan, undated = page["turns"]
+        assert review["stage"] == "review" and review["duration_ms"] == 0
+        assert review["cost_usd"] is None and review["is_error"]
+        assert [item["index"] for item in review["activity"]] == [0, 1, 2, 3, 5]
+        assert (
+            review["activity"][0]["role"] == "user"
+            and review["activity"][3]["role"] == "assistant"
+        )
+        assert review["activity"][2]["exit_code"] == 0
+        assert plan["is_error"] and plan["status_code"] == 429
+        assert (
+            undated["timestamp"] is None
+            and undated["duration_ms"] is None
+            and undated["is_compaction"]
+        )
+        assert (
+            undated["activity"][0]["is_error"]
+            and undated["activity"][0]["exit_code"] is None
+        )
+        target = f"op:{review['turn_id']}:5"
+        jump = (await client.get(base, params={"target": target, "limit": 2})).json()
+        assert jump["offset"] == 0 and jump["operations"]["offset"] == 4
+        result = jump["operations"]["items"][1]
+        assert (
+            result["id"] == target and result["exit_code"] == 7 and result["is_error"]
+        )
+        assert "private-" not in json.dumps(
+            [page, jump]
+        ) and "preview" not in json.dumps(jump)
+        assert (await client.get(base + "?preview=true")).status_code == 422
+        detail = (
+            await client.get(base, params={"target": target, "preview": True})
+        ).json()
+        assert "private-" not in json.dumps(
+            detail
+        ) and "synthetic-secret" not in json.dumps(detail)
+        assert [
+            op["preview"] for op in detail["operations"]["items"] if "preview" in op
+        ] == ["Process exited with code 7\nOutput:\n[REDACTED]"]
 
 
 def test_runs_uses_one_read_without_block_or_blob_access(tmp_path):

@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from burndiff.analysis.exec_parser import is_exec_output_error, parse_shell_cmd
+from burndiff.ir.configuration import record_inputs
 from burndiff.ir.models import Block, Session, Turn, Usage
 
 from .base import estimated_usage, number, obj, string, text_parts, tool_details
@@ -139,6 +140,7 @@ def read_turns(
                 is_compaction=compacted,
                 blocks=queued,
             )
+            record_inputs(current)
             compacted = False
             queued = []
             text = (

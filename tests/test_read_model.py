@@ -90,6 +90,162 @@ def test_v1_projection_is_rebuilt_with_problem_links(tmp_path):
         assert read_model.sync_read_model(conn, catalog) == 0
 
 
+def test_legacy_estimates_remain_readable_until_explicit_upgrade(tmp_path, monkeypatch):
+    db = tmp_path / "legacy.db"
+    catalog = load_pricing()
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("proxy", "older", "Older")["id"]
+        _write(repo, run, 0, None)
+        read_model.sync_read_model(conn, catalog)
+        with conn:
+            conn.execute("""
+                UPDATE workflow_summaries SET summary = json_set(
+                    json_remove(summary, '$[10]'), '$[9][0][4].kind', 'estimate'
+                )
+            """)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                read_model,
+                "analyze_run",
+                lambda *a, **kw: pytest.fail("unexpected rebuild"),
+            )
+            data = read_model.query_overview(conn, catalog, None, None, "all", False)
+            assert (
+                data["legacy_estimates"] and data["problems"][0]["kind"] == "estimate"
+            )
+            assert read_model.sync_read_model(conn, catalog) == 0
+        assert read_model.sync_read_model(conn, catalog, upgrade=True) == 1
+        assert read_model.sync_read_model(conn, catalog, upgrade=True) == 0
+        updated = read_model.query_overview(conn, catalog, None, None, "all", False)
+        assert not updated["legacy_estimates"]
+        assert updated["totals"] == data["totals"]
+        assert updated["problems"][0]["reason"] == "large_direct"
+
+
+def test_groups_keep_causes_and_count_only_actual_duplicates(tmp_path):
+    with closing(connect(tmp_path / "observations.db")) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("codex", "observations", "Synthetic")["id"]
+        repo.write_turns(
+            run,
+            [
+                Turn(
+                    Session(),
+                    index,
+                    "openai",
+                    model="test",
+                    usage=Usage(5000),
+                    blocks=[
+                        Block(
+                            "tool_call",
+                            "private",
+                            tool_name="read_file",
+                            args={"line": line},
+                        ),
+                        Block(
+                            "file_read",
+                            "private",
+                            "tool",
+                            "private-path",
+                            "read_file",
+                            args={"line": line},
+                            token_count=2000 if index == 3 else 750,
+                        ),
+                        Block("msg", "private", token_count=5000 if index == 3 else 20),
+                    ],
+                )
+                for index, line in enumerate([1, 2, 2, 3])
+            ],
+        )
+        repo.complete_run(run, 0)
+        catalog = load_pricing()
+        read_model.sync_read_model(conn, catalog)
+        data = read_model.query_overview(conn, catalog, "codex", "test", "all", False)
+        groups = {
+            group["examples"][0]["reason"]: group for group in data["problem_groups"]
+        }
+        assert groups["changed_args"]["events"] == 2
+        assert groups["exact_read"]["events"] == groups["duplicate_args"]["events"] == 1
+        loop = groups["duplicate_args"]["examples"][0]
+        assert (loop["duplicate_count"], loop["streak_length"]) == (1, 4)
+        findings, _, _ = _findings(analyze_run(conn, workflow_runs(conn)[0]))
+        (streak,) = findings["thrashing_loop"]
+        assert (
+            streak["count"] == streak["duplicate_count"] == 1
+            and streak["streak_length"] == 4
+        )
+        assert (
+            loop["target"] == "op:3:0"
+            and groups["exact_read"]["examples"][0]["repeat_of"] == "op:2:1"
+        )
+        assert groups["large_direct"]["examples"][0]["high_share"] is False
+        assert groups["high_share"]["examples"][0]["direct_tokens"] == 750
+        assert "private" not in str(groups)
+
+
+def test_failed_commands_keep_duplicate_calls_and_high_share_without_savings(tmp_path):
+    with closing(connect(tmp_path / "failed-commands.db")) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("codex", "failures", "Synthetic")["id"]
+        repo.write_turns(
+            run,
+            [
+                Turn(
+                    Session(),
+                    index,
+                    "openai",
+                    usage=Usage(500),
+                    blocks=[
+                        Block(
+                            "tool_call",
+                            "test",
+                            tool_name="exec_command",
+                            args={"value": 1},
+                            token_count=10,
+                        ),
+                        Block(
+                            "tool_result",
+                            "test",
+                            "tool",
+                            tool_name="exec_command",
+                            args={"value": 1},
+                            is_error=True,
+                            token_count=100,
+                        ),
+                    ],
+                )
+                for index in range(3)
+            ],
+        )
+        repo.complete_run(run, 0)
+        catalog = load_pricing()
+        read_model.sync_read_model(conn, catalog)
+        data = read_model.query_overview(conn, catalog, None, None, "all", False)
+        groups = {
+            (example["kind"], example.get("reason")): group
+            for group in data["problem_groups"]
+            for example in group["examples"]
+        }
+        assert {key: group["events"] for key, group in groups.items()} == {
+            ("command", None): 3,
+            ("loop", "duplicate_args"): 2,
+            ("output", "high_share"): 3,
+        }
+        assert groups["command", None]["examples"][0]["target"] == "op:1:1"
+        loop = groups["loop", "duplicate_args"]["examples"][0]
+        assert loop["target"] == "op:2:0"
+        assert (loop["duplicate_count"], loop["streak_length"]) == (2, 3)
+        output = groups["output", "high_share"]["examples"][0]
+        assert output["high_share"] and output["target"] == "op:1:1"
+        assert (output["direct_tokens"], output["tokens"], output["saved_tokens"]) == (
+            100,
+            300,
+            0,
+        )
+        assert data["waste_summary"]["tokens"] == 30
+
+
 def test_materialized_queries_match_reference_at_the_exact_hour_cutoff(
     tmp_path, monkeypatch
 ):

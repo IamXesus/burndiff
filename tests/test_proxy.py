@@ -433,6 +433,9 @@ async def test_anthropic_lineage_isolates_parallel_runs_and_skips_tied_prefixes(
                     assert (await requests[name]).status_code == 200
 
         records = {row["source_turn_id"]: row for row in _rows(db)}
+        snapshots = {name: json.loads(row["meta_json"])["config_v1"] for name, row in records.items()}
+        assert snapshots["A1"] == snapshots["B2"]
+        assert snapshots["A1"]["instructions"] != snapshots["A2"]["instructions"]
         assert len({row["session_id"] for row in records.values()}) == 2
         for first, last in (("A1", "A2"), ("B1", "B2")):
             assert records[first]["session_id"] == records[last]["session_id"]

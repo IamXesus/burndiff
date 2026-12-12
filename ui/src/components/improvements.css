@@ -23,8 +23,8 @@
 .signals article + article, .signals > details { border-top: 1px solid var(--border); }
 .reach { color: var(--text-secondary); font-size: 14px; }
 .reach strong { display: block; font-size: 21px; font-variant-numeric: tabular-nums; color: var(--accent); }
-.improvements .actions { display: flex; flex-wrap: wrap; column-gap: 22px; margin-top: 6px; }
-.actions details[open] { flex-basis: 100%; padding-bottom: 10px; }
+.improvements .actions { margin-top: 6px; }
+.improvements .actions p { margin-block-end: 10px; }
 .improvements summary, .advanced-report > summary, .improvements a {
   cursor: pointer;
   color: var(--accent);
@@ -34,12 +34,7 @@
 }
 .improvements summary:hover, .advanced-report > summary:hover { text-decoration: underline; }
 .actions a { display: block; width: fit-content; }
-.actions p + p, .tracking p { margin-block: 8px; }
 .signals > details > summary { padding-inline: 24px; }
-.tracking { padding: 20px; border-inline-start: 4px solid var(--accent); }
-.improvements .quiet-button { min-height: 44px; padding-inline: 14px; }
-.improvements aside { margin-top: 6px; }
-.improvements aside p { margin-top: 5px; }
 .advanced-report > summary { margin-bottom: 12px; border-top: 1px solid var(--border); }
 @media (max-width: 700px) {
   .signals article { grid-template-columns: 1fr; gap: 6px; padding: 16px 16px 8px; }

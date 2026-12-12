@@ -12,6 +12,7 @@ https://code.claude.com/docs/en/agent-sdk/cost-tracking
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 
+from burndiff.ir.configuration import observation, record_inputs
 from burndiff.ir.models import Block, Session, Turn, Usage
 
 from .base import estimated_usage, number, obj, string, text_parts, tool_details
@@ -132,12 +133,16 @@ def read_turns(records: Iterable[dict | None]) -> Iterator[Turn | None]:
                 state.queued = []
                 state.compacted = False
                 state.calls.clear()
+                record_inputs(current)
+            if config := observation({**record, "cli_version": record.get("version")}):
+                meta = current.meta or {}
+                current.meta = {**meta, "config_v1": meta.get("config_v1", {}) | config}
             if current.usage is None:
                 current.usage = _usage(message)
                 cache = obj(obj(message.get("usage")).get("cache_creation"))
                 long_write = number(cache.get("ephemeral_1h_input_tokens"))
                 if current.usage is not None and long_write:
-                    current.meta = {"cache_write_1h_tokens": long_write}
+                    current.meta = {**(current.meta or {}), "cache_write_1h_tokens": long_write}
             current.blocks.extend(_blocks(message.get("content"), "assistant", state))
         elif kind == "user":
             for block in _blocks(message.get("content"), "user", state):

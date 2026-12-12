@@ -5,6 +5,7 @@ from typing import Annotated, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .configuration import validated
 from .models import Block, Session, Turn, Usage
 
 MAX_INGEST_BYTES = 8 * 1024 * 1024
@@ -107,6 +108,8 @@ class WatchBatch(BaseModel):
         if type(priority) is not int or not 0 <= priority <= 3:
             raise ValueError("Invalid label priority")
         for meta in (self.run_meta, *(turn.meta or {} for turn in self.turns)):
+            if "config_v1" in meta and validated(meta["config_v1"]) != meta["config_v1"]:
+                raise ValueError("Invalid configuration snapshot")
             if any(
                 meta.get(key) is not None and not isinstance(meta[key], str)
                 for key in ("kandev_task_id", "provider_response_id", "turn_id")

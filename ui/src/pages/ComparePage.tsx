@@ -175,7 +175,6 @@ export function ComparePage({ runs, lang }: Props) {
   if (runs.length < 2) {
     return (
       <section className="card empty-card">
-        <h1>{t.tabCompare}</h1>
         <p>{t.compareNeedTwo}</p>
       </section>
     );
@@ -407,7 +406,6 @@ export function ComparePage({ runs, lang }: Props) {
 
   return (
     <>
-      <header className="screen-heading"><h1>{t.tabCompare}</h1></header>
       <section className="card">
         <div className="selector-row">
           <div className="selector-group">

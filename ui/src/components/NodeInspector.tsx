@@ -9,7 +9,7 @@ import { TraceMarkers, traceLabel } from "./TraceWaterfall";
 
 type View = "overview" | "payload" | "diff";
 
-export function NodeInspector({ node, problem, lang, onClose }: { node: TraceNode | null; problem?: Problem; lang: Lang; onClose: () => void }) {
+export function NodeInspector({ node, problems, lang, onClose }: { node: TraceNode | null; problems?: Problem[]; lang: Lang; onClose: () => void }) {
   const t = DASHBOARD[lang];
   const [view, setView] = useState<View>("overview");
   const tab = node?.turn_id == null ? "overview" : view;
@@ -47,7 +47,7 @@ export function NodeInspector({ node, problem, lang, onClose }: { node: TraceNod
         <h3>{traceLabel(node, lang)}</h3>
         <TraceMarkers node={node} lang={lang} />
         {tab === "overview" && <>
-          {problem && <p><ProblemText item={problem} lang={lang} /></p>}
+          {problems?.map((problem, index) => <p key={index}><ProblemText item={problem} lang={lang} /></p>)}
           <dl className="trace-values">{values.filter(([, value]) => value != null).map(([label, value]) => (
             <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
           ))}</dl>

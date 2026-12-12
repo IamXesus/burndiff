@@ -254,37 +254,20 @@ test("loads overview metadata and defers the run list until compare opens", asyn
   await waitFor(() => expect(api.mock.calls.map(([url]) => url)).toContain("/api/runs"));
 });
 
-test("tracks a grouped signal without mistaking missing follow-up data for zero failures", async () => {
-  const user = userEvent.setup();
+test("shows grouped evidence without timers, advice or unavailable deliveries", async () => {
   const run = listed();
   const initial = toOverview(run);
   initial.problem_groups = [{ events: 3, runs: 1, examples: [
     { kind: "command", code: 127, run_id: 1, session_id: 2, turn_id: 3, number: 2, target: "op:3:0" },
   ] }];
-  const after = toOverview(run);
-  after.problem_groups = [];
-  after.totals.turns = 0;
-  const api = mockApi({ "/api/runs": [run], [`/api/overview?${FILTERS}`]: initial,
-    "/api/overview?period=24h&hide_noise=true": after });
-  const view = render(<App />);
-  await user.click(await screen.findByText("Show examples"));
-  expect(screen.getByRole("link", { name: /Run #1/ }).getAttribute("href")).toBe("#runs/1/op:3:0");
-  await user.click(screen.getByText("Suggested change"));
-  await user.click(screen.getByRole("button", { name: "Start experiment" }));
-  expect(screen.getByText(/Events per 100 turns: 75/)).toBeTruthy();
-  expect(api.mock.calls.some(([path]) => path.includes("period=24h"))).toBe(false);
-  view.unmount();
-  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 86401000);
-  try {
-    const empty = render(<App />);
-    await screen.findByText(/Insufficient data for the latest/);
-    empty.unmount();
-    after.totals.turns = 20;
-    render(<App />);
-    await screen.findByText(/0 \/ 20/);
-    await user.click(screen.getByRole("button", { name: "Remove experiment" }));
-    expect(localStorage.getItem("burndiff-experiment-v1")).toBeNull();
-  } finally { clock.mockRestore(); }
+  localStorage.setItem("burndiff-experiment-v1", JSON.stringify({ start: 0, events: 1, turns: 2,
+    filters: { source: "", model: "", hideNoise: true, period: "all" }, signal: { kind: "command", code: 127 } }));
+  const api = mockApi({ "/api/runs": [run], [`/api/overview?${FILTERS}`]: initial });
+  render(<App />);
+  expect((await screen.findByRole("link", { name: /Run #1/ })).getAttribute("href")).toBe("#runs/1/op:3:0");
+  expect(screen.getByText(/events: 3/).textContent).toContain("Observed");
+  expect(document.body.textContent).not.toMatch(/experiment|suggested change|deliveries|shipped task/i);
+  expect(api.mock.calls.map(([url]) => url).sort()).toEqual(["/api/meta", `/api/overview?${FILTERS}`]);
 });
 
 test("toggles Dark/Light theme and EN/RU language and persists to localStorage", async () => {
@@ -398,20 +381,77 @@ test("links a failed operation to its turn and separates skills across compactio
       direct_tokens: 10, last_seen_turn: 1, is_error: true, preview: "private-output", children: [] },
   ] });
   trace.problems = [{ kind: "command", run_id: 1, turn_id: 22, session_id: 3, number: 2, target: "op:22:0", code: 7 }];
-  mockApi({ "/api/runs": [listed()], [`/api/overview?${FILTERS}`]: { ...toOverview(listed()), problems: trace.problems },
+  const operation = { ...turns[1].children[0], event: "tool_result", tool: "exec_command", exit_code: 7 };
+  const previewPath = "/api/runs/1/evidence?target=op:22:0&limit=1&preview=true";
+  const before = { id: 21, number: 1, input_tokens: 100, source: "reconstruction", usage_source: "provider" };
+  const after = { ...before, id: 22, number: 2, input_tokens: 40 };
+  const context = { compactions: [after], cache: { read: 0, write: 0, previous_read: null, previous_write: null, confirmed: false, lost: null, reason: null, section: null } };
+  const skill = { category: "skills", first: 1, last: 1, target: "op:21:0", direct_tokens: 17, repeat_tokens: 0, tool: "Read", change: "added", can_cap: true };
+  const api = mockApi({ "/api/runs": [listed()], [`/api/overview?${FILTERS}`]: { ...toOverview(listed()), problems: trace.problems },
+    "/api/runs/1/context?turn_id=21": { ...before, ...context, previous: null, blocks: [skill] },
+    "/api/runs/1/context?turn_id=22": { ...after, ...context, previous: before, blocks: [
+      { ...skill, change: "removed" }, { ...skill, category: "results", first: 2, last: 2, target: "op:22:0", direct_tokens: 10, can_cap: false },
+    ] },
+    "/api/runs/1/summary": listed(),
+    "/api/runs/1/evidence?target=op:22:0": { total: 2, offset: 0, limit: 30, turns: turns.map(turn => ({ ...turn, children: [] })),
+      target: "op:22:0", operations: { total: 1, offset: 0, limit: 30, items: [operation] } },
+    [previewPath]: { total: 2, offset: 1, limit: 1, turns: [{ ...turns[1], children: [] }],
+      target: "op:22:0", operations: { total: 1, offset: 0, limit: 1, items: [{ ...operation, preview: "[REDACTED] output" }] } },
     "/api/runs/1/trace": trace, "/api/turns/22/detail?previews=false": { overview: makeDiff(second), blocks: [], cache_diff: {} },
     "/api/turns/21/detail?previews=false": { overview: makeDiff(first), blocks: [], cache_diff: {} } });
   render(<App />);
   await user.click(await screen.findByRole("link", { name: /Session 3 · Turn 2/ }));
   await waitFor(() => expect(document.activeElement?.getAttribute("data-trace-entry")).toBe("op:22:0"));
   expect(document.body.textContent).not.toContain("private-");
-  await user.click(screen.getByRole("button", { name: "Context X-Ray" }));
+  expect(api.mock.calls.map(([url]) => url)).not.toContain("/api/runs/1/trace");
+  expect(api.mock.calls.map(([url]) => url)).not.toContain(previewPath);
+  expect(screen.getByText("Exit code: 7")).toBeTruthy();
+  expect(screen.getByText("Failed. Reason unknown.")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: /Context X-Ray/ }));
+  await screen.findByText("Skills · 0");
+  expect(screen.getByText("Input change").nextElementSibling?.textContent).toBe("-60");
+  expect(api.mock.calls.map(([url]) => url)).not.toContain("/api/runs/1/trace");
+  expect(api.mock.calls.map(([url]) => url)).not.toContain(previewPath);
+  await user.keyboard("{Escape}");
+  const show = screen.getByRole("button", { name: /Show content/ });
+  await user.click(show);
+  await screen.findByText("[REDACTED] output");
+  await user.keyboard("{Escape}");
+  expect(document.activeElement).toBe(show);
+  expect(screen.queryByText("[REDACTED] output")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Open full trace" }));
+  await user.click(await screen.findByRole("button", { name: "Context X-Ray" }));
+  await screen.findByText("Skills · 0");
   expect(screen.queryByText("Skills · 17")).toBeNull();
   expect(screen.getByText("Unattributed").nextElementSibling?.textContent).toBe("30");
   await user.selectOptions(screen.getByRole("combobox", { name: "Turn" }), "turn:21");
-  expect(screen.getByText("Skills · 17")).toBeTruthy();
+  expect(await screen.findByText("Skills · 17")).toBeTruthy();
+  expect(api.mock.calls.map(([url]) => url)).not.toContain("/api/turns/21/detail?previews=false");
   expect(screen.getByText("Unattributed").nextElementSibling?.textContent).toBe("83");
   expect(document.body.textContent).not.toContain("private-");
+});
+
+test("retries only the failed evidence page and never falls back to full trace", async () => {
+  window.location.hash = "#runs/1";
+  const user = userEvent.setup();
+  const path = "/api/runs/1/evidence?offset=0";
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    calls.push(url);
+    if (url === "/api/meta") return Response.json({ has_runs: true, sources: [], models: [] });
+    if (url === "/api/runs/1/summary") return Response.json(listed());
+    if (url === path && calls.filter(call => call === path).length === 1) return new Response("private", { status: 503 });
+    return Response.json({ total: 31, offset: url === path ? 0 : 30, limit: 30, target: null, operations: null,
+      turns: [{ id: "turn:31", type: "turn", label: "31", children: [] }] });
+  });
+  render(<App />);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("503");
+  expect(document.body.textContent).not.toContain("private");
+  await user.click(within(alert).getByRole("button", { name: "Retry read" }));
+  await user.click(await screen.findByRole("link", { name: /Next/ }));
+  await screen.findByRole("link", { name: /Previous/ });
+  expect(calls.sort()).toEqual(["/api/meta", "/api/runs/1/summary", path, path, "/api/runs/1/evidence?offset=30"].sort());
 });
 
 test("breaks tokens into four non-overlapping buckets and opens a run from Overview", async () => {
@@ -435,6 +475,7 @@ test("breaks tokens into four non-overlapping buckets and opens a run from Overv
   expect(screen.getByText("Partial")).toBeTruthy();
   await user.click(screen.getByRole("link", { name: "v1" }));
   expect(window.location.hash).toBe("#runs/1");
+  await user.click(await screen.findByRole("button", { name: "Open full trace" }));
   const inspector = await screen.findByRole("complementary", { name: "Inspector" });
   expect(within(inspector).getByText("$0.00")).toBeTruthy();
 });
@@ -458,6 +499,7 @@ test("resolves legacy #profiler and inspects overlapping turn indices by global 
   });
   const user = userEvent.setup();
   render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Open full trace" }));
   const waterfall = await screen.findByRole("region", { name: "Trace Waterfall" });
   expect(waterfall.querySelectorAll(".trace-row.turn .badge.amber")).toHaveLength(1);
   const knownButton = waterfall.querySelector<HTMLButtonElement>('[data-trace-entry="turn:12"]')!;
@@ -896,6 +938,7 @@ test("opens Findings and Icicle, scopes shortcuts, and keeps the skip link on Co
   });
   const user = userEvent.setup();
   render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Open full trace" }));
   const waterfall = await screen.findByRole("region", { name: "Trace Waterfall" });
   waterfall.focus();
   await user.keyboard("w");
@@ -909,7 +952,7 @@ test("opens Findings and Icicle, scopes shortcuts, and keeps the skip link on Co
   await user.click(screen.getByRole("button", { name: "Findings" }));
   expect(await screen.findByText("Tool schemas consume 44.7% of input")).toBeTruthy();
   expect(screen.queryByText(/0 unused tool/)).toBeNull();
-  expect(screen.queryByText(/If fixed → saves 0/)).toBeNull();
+  expect(screen.queryByText(/Estimated savings: 0/)).toBeNull();
   await user.click(screen.getByRole("button", { name: "Flamegraph (Icicle)" }));
   expect(document.querySelector(".icicle-level-3")).toBeTruthy();
 
