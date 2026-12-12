@@ -88,9 +88,17 @@ CREATE TABLE IF NOT EXISTS blocks (
 CREATE INDEX IF NOT EXISTS ix_turns_req_blob ON turns(req_blob_id);
 CREATE INDEX IF NOT EXISTS ix_blocks_blob ON blocks(blob_id);
 CREATE INDEX IF NOT EXISTS ix_blocks_content ON blocks(content_hash);
+
+CREATE TABLE IF NOT EXISTS tool_profiles (
+    run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    signature TEXT,
+    latest REAL,
+    payload BLOB
+);
 """
 
-_READ_MODEL_VERSION = 2
+_READ_MODEL_VERSION = 3
 _READ_MODEL_SCHEMA = """
 CREATE INDEX IF NOT EXISTS ix_turns_timestamp ON turns(timestamp);
 
@@ -181,8 +189,20 @@ def _install_read_model(conn: sqlite3.Connection) -> None:
                             ON CONFLICT (run_id) DO UPDATE SET dirty_seq = excluded.dirty_seq;
                         END
                     """)
-        if version < _READ_MODEL_VERSION:
+        if version < 2:
             conn.execute("INSERT OR IGNORE INTO dirty_runs SELECT id, 0 FROM runs")
+        if version < 3:
+            for event in ("INSERT", "UPDATE"):
+                conn.execute(f"""
+                    CREATE TRIGGER IF NOT EXISTS tool_revision_{event.lower()}
+                    AFTER {event} ON dirty_runs BEGIN
+                        INSERT INTO tool_profiles(run_id, revision)
+                        SELECT id, NEW.dirty_seq FROM runs WHERE id = NEW.run_id
+                        ON CONFLICT(run_id) DO UPDATE SET revision = excluded.revision,
+                            signature = NULL, latest = NULL, payload = NULL;
+                    END
+                """)
+        if version < _READ_MODEL_VERSION:
             conn.execute(f"PRAGMA user_version = {_READ_MODEL_VERSION}")
     except BaseException:
         conn.rollback()

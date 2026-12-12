@@ -1,4 +1,5 @@
 import json
+import zlib
 from contextlib import asynccontextmanager, closing
 from dataclasses import asdict
 
@@ -364,9 +365,10 @@ async def test_tools_scoped_sizes_outcomes_and_private_examples(tmp_path, monkey
     "capture_response,early_result", [(True, False), (False, False), (True, True)]
 )
 async def test_tools_archive_history_copy_and_exact_replay(
-    tmp_path, capture_response, early_result
+    tmp_path, capture_response, early_result, monkeypatch
 ):
     from burndiff.analysis.prompt import prompt_blocks
+    from burndiff.web import tools
 
     db = tmp_path / "tools.db"
     meta = {"kandev_task_id": "task-fixture"}
@@ -459,6 +461,18 @@ async def test_tools_archive_history_copy_and_exact_replay(
             and paired["items"][0]["context_tokens"] == item["direct_tokens"]
         )
         assert (await client.get("/api/tools?model=copy")).json()["turns"] == 0
+        tools.refresh_tool_profiles(db)
+        with closing(connect(db, read_only=True)) as reader:
+            payload = reader.execute(
+                "SELECT payload FROM tool_profiles WHERE run_id=?", (proxy,)
+            ).fetchone()[0]
+            assert b"private" not in zlib.decompress(payload)
+        with monkeypatch.context() as patch:
+            patch.setattr(tools, "_records", lambda *_: pytest.fail("reopened blocks"))
+            tools.refresh_tool_profiles(db)
+            assert (await client.get("/api/tools")).json() == data
+            filtered = await client.get("/api/tools?source=codex&model=canonical")
+            assert filtered.json() == paired
         context = await client.get(f"/api/runs/{codex}/context?turn_id=6")
         assert "private" not in context.text and "event_key" not in context.text
         snapshot = context.json()
@@ -478,6 +492,52 @@ async def test_tools_archive_history_copy_and_exact_replay(
         )
         initial = (await client.get(f"/api/runs/{proxy}/context?turn_id=1")).json()
         assert initial["blocks"] == [dict(snapshot["blocks"][0], change="added")]
+        with closing(connect(db)) as writer, writer:
+            writer.execute("UPDATE turns SET meta_json='{}' WHERE id=6")
+        changed = (await client.get("/api/tools")).json()
+        assert changed["turns"] == 5
+        tools.refresh_tool_profiles(db)
+        assert (await client.get("/api/tools")).json() == changed
+
+
+def test_tool_profile_upgrade_rejects_concurrent_stale_publish(tmp_path, monkeypatch):
+    from burndiff.web import tools
+
+    db = tmp_path / "v2.db"
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("codex", "profile", "test")["id"]
+        repo.write_turns(run, [Turn(Session(), 0, "openai", usage=Usage(), blocks=[
+            Block("tool_call", "text", tool_name="read_file")
+        ])])
+        repo.complete_run(run, 0)
+        conn.executescript("""
+            DROP TRIGGER tool_revision_insert;
+            DROP TRIGGER tool_revision_update;
+            DROP TABLE tool_profiles;
+            PRAGMA user_version=2;
+        """)
+        before = tools.tool_profile(conn, None, None, "all", False)
+        assert before["items"][0]["errors"] == 0
+
+    project = tools._project
+
+    def concurrent_write(reader, workflow):
+        snapshot = project(reader, workflow)
+        with closing(connect(db)) as writer, writer:
+            writer.execute("UPDATE blocks SET is_error=1")
+        return snapshot
+
+    with closing(connect(db)) as conn:
+        with monkeypatch.context() as patch:
+            patch.setattr(tools, "_project", concurrent_write)
+            tools.refresh_tool_profiles(db)
+        assert conn.execute("SELECT count(payload) FROM tool_profiles").fetchone()[0] == 0
+        current = tools.tool_profile(conn, None, None, "all", False)
+        assert current["items"][0]["errors"] == 1
+        tools.refresh_tool_profiles(db)
+        assert conn.execute("SELECT count(payload) FROM tool_profiles").fetchone()[0] == 1
+        assert tools.tool_profile(conn, None, None, "all", False) == current
 
 
 @pytest.mark.asyncio

@@ -6,7 +6,7 @@ import sqlite3
 import webbrowser
 from contextlib import asynccontextmanager, closing, suppress
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 
 import uvicorn
 from fastapi import FastAPI
@@ -18,6 +18,7 @@ from burndiff.analysis.read_model import refresh_read_model
 from burndiff.ir.db import connect
 
 from .api import router
+from .tools import refresh_tool_profiles
 
 STATIC = Path(__file__).with_name("static")
 _LOG = logging.getLogger(__name__)
@@ -25,6 +26,21 @@ _LOG = logging.getLogger(__name__)
 
 def create_app(db: Path, *, ingest_token: str | None = None) -> FastAPI:
     refresh = asyncio.Event()
+    tools_dirty = asyncio.Event()
+    stopped = Event()
+
+    async def tools_loop():
+        await tools_dirty.wait()
+        while True:
+            tools_dirty.clear()
+            try:
+                await asyncio.to_thread(refresh_tool_profiles, db, stopped.is_set)
+            except (sqlite3.Error, ValueError):
+                _LOG.exception("Could not refresh tool profiles")
+            try:
+                await asyncio.wait_for(tools_dirty.wait(), timeout=30)
+            except TimeoutError:
+                pass
 
     def refresh_once() -> None:
         refresh_read_model(db, load_pricing())
@@ -37,6 +53,8 @@ def create_app(db: Path, *, ingest_token: str | None = None) -> FastAPI:
                 await asyncio.to_thread(refresh_once)
             except sqlite3.Error:
                 _LOG.exception("Could not refresh the dashboard read model")
+            finally:
+                tools_dirty.set()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -51,12 +69,16 @@ def create_app(db: Path, *, ingest_token: str | None = None) -> FastAPI:
         app.state.schedule_refresh = lambda: loop.call_soon_threadsafe(refresh.set)
         refresh.set()
         worker = asyncio.create_task(refresh_loop())
+        stopped.clear()
+        tools_worker = asyncio.create_task(tools_loop())
         try:
             yield
         finally:
-            worker.cancel()
-            with suppress(asyncio.CancelledError):
-                await worker
+            stopped.set()
+            for task in (worker, tools_worker):
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
     app = FastAPI(title="burndiff", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.db = db

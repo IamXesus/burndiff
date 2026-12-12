@@ -145,6 +145,9 @@ def workflow_turns(conn: sqlite3.Connection, run: WorkflowRun) -> list:
     return list(conn.execute(
         f"""
         SELECT t.id, t.session_id, t.turn_index, t.timestamp, t.provider, t.model,
+               s.run_id AS member_id, t.is_compaction,
+               json_extract(t.meta_json, '$.request_truncated') AS request_truncated,
+               json_extract(t.meta_json, '$.response_truncated') AS response_truncated,
                t.input_tokens, t.cached_read_tokens, t.cache_write_tokens, t.output_tokens,
                t.usage_source, t.cost_usd, t.cache_bust_confirmed,
                t.cache_bust_wasted_tokens, t.cache_bust_cost_usd, t.req_blob_id,

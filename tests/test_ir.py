@@ -24,7 +24,7 @@ def test_sqlite_schema_journaling_and_constraints(tmp_path):
             "runs", "sessions", "turns", "blocks", "blobs",
             "workflow_summaries", "workflow_rollups", "workflow_run_members",
             "dirty_runs", "read_model_meta", "workflow_filtered_waste",
-            "outcome_snapshots",
+            "outcome_snapshots", "tool_profiles",
         }
 
         repo = Repository(conn)

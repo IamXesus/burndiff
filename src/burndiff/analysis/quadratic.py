@@ -551,7 +551,8 @@ def _cached_lifetimes(
     # out of the process-wide cache.
     if len(db_identity) == 1:
         return compute()
-    if archive_outputs:
+    all_archived = all(map(_archived, turns))
+    if archive_outputs or all_archived:
         ids = [turn["req_blob_id"] for turn in turns if _archived(turn)]
         watermark = tuple(
             tuple(row)
@@ -583,6 +584,10 @@ def _cached_lifetimes(
         tuple(boundaries),
     )
     with _lifetime_lock:
+        if archive_outputs and all_archived:
+            full = (*key[:3], False, watermark, tuple(boundaries))
+            if full in _lifetime_cache or full in _lifetime_flights:
+                key = full
         raw = _lifetime_cache.get(key)
         if raw is not None:
             _lifetime_cache.move_to_end(key)

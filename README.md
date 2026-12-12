@@ -377,6 +377,12 @@ results. Context estimates count those outputs on each selected turn carrying
 them (for imports, until compaction). Missing sizes are not zeros. Names outside
 the safe list are grouped separately from unnamed tools.
 
+The server precomputes tool profiles in the background on startup and after
+ingest, checking for external proxy writes every 30 seconds. `tool_profiles`
+stores measurements, filter fields and Replay references, not commands or
+outputs. Pending runs and filters that cut a session short may still require
+archive reads. Initial processing can take time on large databases.
+
 **Context** (`#context`) starts at the last Replay selection when available.
 Choose a run, range and turn, then follow a block back to Replay. This view
 includes all runs, independent of sidebar filters. **Compare** (`#compare`)
