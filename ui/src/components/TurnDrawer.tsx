@@ -1,3 +1,4 @@
+import { ReadError } from "../components/ReadError";
 import { useCallback, useEffect, useId, useRef } from "react";
 import { createPortal } from "react-dom";
 import { type TimelineTurn, type TurnCacheDiff, useResource } from "../api";
@@ -216,9 +217,7 @@ export function TurnDrawer({ turn, onClose, lang }: Props) {
           <progress className="loading-bar" aria-label={t.loadingTurn} />
         ) : null}
         {diffRes.status === "error" ? (
-          <p className="alert-banner" role="alert">
-            {diffRes.message}
-          </p>
+          <ReadError error={diffRes} lang={lang} area={lang === "ru" ? "Различия кэша" : "Cache Diff"} />
         ) : null}
 
         {confirmed === 1 ? (
@@ -226,7 +225,6 @@ export function TurnDrawer({ turn, onClose, lang }: Props) {
             <div>
               <strong>{t.drawerBustTitle}</strong> — {t.drawerReason}:{" "}
               {bustReasonLabel(reason, lang)}{" "}
-              {reason ? <span className="mono">({reason})</span> : null}
               {jsonPath ? (
                 <>
                   , {t.drawerPath}: <code>{jsonPath}</code>

@@ -95,7 +95,9 @@ def _original() -> list[tuple[str, str, str, list[Sample]]]:
             f"command-{i}",
             "run_command",
             {"command": "check-fixture"},
-            "Fixture check failed.",
+            "Process exited with code 1\nOutput:\nFixture check failed."
+            if i == 0
+            else "Fixture check failed.",
             True,
         )
         for i in range(3)

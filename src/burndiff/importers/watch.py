@@ -5,6 +5,7 @@ import os
 import sqlite3
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import sleep
@@ -181,6 +182,8 @@ class _Reader:
         self.anchor = b""
         self.tags = {}
         self.priority = 0
+        self.refs = {}
+        self.local_key = None
 
     def _records(self) -> Iterator[dict | None]:
         while True:
@@ -213,11 +216,14 @@ class _Reader:
             )
             stream.seek(self.offset)
         records = JsonlRecords(stream, stop_at=end)
-        self.pending = records
+        if self.local_key:
+            from burndiff.ir.local_refs import index
+            self.pending = index(records,self.local_key,signature,self.refs)
+        else:
+            self.pending = records
         for turn in self.turns:
             if turn is None:
                 break
-            self.priority = transcript_tags(turn, self.tags, self.priority)
             yield turn
         self.pending = ()
         self.offset = records.bytes_read
@@ -228,12 +234,23 @@ class _Reader:
 class Watcher:
     def __init__(
         self, state: Path, destination: str, send: Callable[[WatchBatch], WatchAck],
-        *, follow: bool = False,
+        *, follow: bool = False, since: datetime | None = None,
+        until: datetime | None = None,
+        local_db: Path | None = None,
+        local_send=None,
+        kandev: bool = False,
     ):
         self.state = state.expanduser().resolve()
         self.destination = digest(destination)
         self.send = send
+        self.local_db = local_db
+        self.local_send = local_send
+        self.kandev = kandev
+        self.pairs = set()
         self.follow = follow
+        self.since = since
+        self.until = until
+        self.undated = 0
         self.readers = {}
         try:
             self.data = json.loads(self.state.read_text(encoding="utf-8"))
@@ -289,7 +306,7 @@ class Watcher:
             ),
             turns=turns,
         )
-        ack = self.send(batch)
+        ack = self.local_send(batch,reader.refs) if self.local_send else self.send(batch)
         tail = turns[-1]
         if ack["max_turn_index"] < tail.turn_index or (
             ack["max_turn_index"] == tail.turn_index
@@ -303,8 +320,10 @@ class Watcher:
             len(tail.blocks),
         ]
 
-    def _scan_file(self, path: Path, source: Format) -> bool:
+    def _scan_file(self, path: Path, source: Format, stopped: Callable[[], bool] | None) -> bool:
         file_key = digest(str(path))
+        from burndiff.ir.local_refs import register
+        local_key = register(self.local_db,path) if self.local_db else None
         with path.open("rb") as stream:
             stat = os.fstat(stream.fileno())
             signature = [
@@ -315,7 +334,11 @@ class Watcher:
                 stat.st_ctime_ns,
             ]
             file_position = [source.value, self.follow, *signature]
+            if self.kandev:
+                file_position.append("kandev")
             if self.cursor["files"].get(file_key) == file_position:
+                if self.kandev and (pair := self.cursor.get("kandev", {}).get(file_key)):
+                    self.pairs.add(tuple(pair))
                 return False
             reader = self.readers.pop(path, None)
             if (
@@ -336,6 +359,7 @@ class Watcher:
                         return False
                 reader = _Reader(path, source)
 
+            reader.local_key = local_key
             source_key = _source_key(path, reader.source)
             conversation = (
                 conversation_id(path) if reader.source is Format.ANTIGRAVITY else None
@@ -345,6 +369,19 @@ class Watcher:
             session = None
             changed = False
             for turn in reader.read(stream, signature, self.follow):
+                if stopped and stopped():
+                    return changed
+                if self.since is not None:
+                    try:
+                        stamp = datetime.fromisoformat(turn.timestamp or "")
+                        if stamp.tzinfo is None:
+                            raise ValueError
+                    except ValueError:
+                        self.undated += 1
+                        continue
+                    if stamp < self.since or (self.until and stamp > self.until):
+                        continue
+                reader.priority = transcript_tags(turn, reader.tags, reader.priority)
                 if conversation and turn.session.source_session_id != conversation:
                     turn.session = replace(turn.session, source_session_id=conversation)
                 key = digest(
@@ -369,12 +406,17 @@ class Watcher:
                 changed = True
 
         # A failed delivery leaves the saved frontier and parser checkpoint untouched.
-        if changed or progress:
+        if changed or progress or self.since is not None:
             old_cursor = self.cursor
             self.cursor = {
                 "sessions": {**old_cursor["sessions"], source_key: progress},
                 "files": {**old_cursor["files"], file_key: file_position},
             }
+            if self.kandev:
+                pair = (reader.tags.get("kandev_task_id"), reader.tags.get("kandev_session_id"))
+                self.cursor["kandev"] = {**old_cursor.get("kandev", {}), file_key: pair}
+                if all(pair):
+                    self.pairs.add(pair)
             self.data["destinations"][self.destination] = self.cursor
             try:
                 self._save()
@@ -386,16 +428,20 @@ class Watcher:
             del self.readers[next(iter(self.readers))]
         return changed
 
-    def scan(self, paths: list[Path], source: Format) -> int:
+    def scan(
+        self, paths: list[Path], source: Format, *, stopped: Callable[[], bool] | None = None
+    ) -> int:
         changed = 0
         error = None
         for path, kind in _discover(paths, source):
+            if stopped and stopped():
+                break
             try:
                 if path == self.state:
                     raise WatchError(
                         "Watch state and transcript paths must be different."
                     )
-                changed += self._scan_file(path, kind)
+                changed += self._scan_file(path, kind, stopped)
             except (OSError, sqlite3.Error, WatchError) as exc:
                 self.readers.pop(path, None)
                 error = exc
@@ -411,10 +457,14 @@ def watch_loop(
     interval: float,
     once: bool,
     on_error: Callable[[Exception], None],
+    metadata: Callable[[Watcher], None] | None = None,
 ) -> int:
     while True:
         try:
+            watcher.pairs.clear()
             updated = watcher.scan(paths, source)
+            if metadata:
+                metadata(watcher)
         except (OSError, sqlite3.Error, WatchError) as exc:
             if once:
                 raise

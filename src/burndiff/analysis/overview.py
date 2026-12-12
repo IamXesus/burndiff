@@ -155,8 +155,9 @@ def workflow_turns(conn: sqlite3.Connection, run: WorkflowRun) -> list:
     ))
 
 
-def canonical_turns(rows) -> list[tuple[sqlite3.Row, bool]]:
-    pairs = run_turn_pairs(rows)
+def canonical_turns(rows, pairs=None) -> list[tuple[sqlite3.Row, bool]]:
+    if pairs is None:
+        pairs = run_turn_pairs(rows)
     copies = set(pairs.values())
     return [
         (row, row["id"] in copies)

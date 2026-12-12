@@ -1,3 +1,4 @@
+import { ReadError } from "../components/ReadError";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type RunDetail,
@@ -78,9 +79,7 @@ export function ProfilerPage({ runId, lang }: Props) {
 
   if (detailRes.status === "error") {
     return (
-      <p className="alert-banner" role="alert">
-        {t.errorRun} {detailRes.message}
-      </p>
+      <ReadError error={detailRes} lang={lang} area={t.errorRun} />
     );
   }
 
@@ -303,9 +302,7 @@ export function ProfilerPage({ runId, lang }: Props) {
         {timelineRes.status === "loading" ? (
           <progress className="loading-bar" aria-label={t.loadingRun} />
         ) : timelineRes.status === "error" ? (
-          <p className="alert-banner" role="alert">
-            {timelineRes.message}
-          </p>
+          <ReadError error={timelineRes} lang={lang} area={t.timelineTitle} />
         ) : (
           <TimelineChart
             turns={timelineRes.data.turns}

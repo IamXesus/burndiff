@@ -1,3 +1,5 @@
+import { ReadError } from "../components/ReadError";
+import { Problems } from "../components/Problems";
 import { useState } from "react";
 import { type Filters, type Overview, filterQuery, useResource } from "../api";
 import { TokenDonut } from "../components/TokenDonut";
@@ -10,8 +12,7 @@ export function OverviewPage({ filters, lang, emptyDatabase, onClear }: {
 }) {
   const t = DASHBOARD[lang];
   const [sort, setSort] = useState<"cost" | "waste">("cost");
-  const [attempt, retry] = useState(0);
-  const result = useResource<Overview>(`/api/overview?${filterQuery(filters)}`, attempt);
+  const result = useResource<Overview>(`/api/overview?${filterQuery(filters)}`);
   if (emptyDatabase) {
     const copy = COPY[lang];
     return <div className="screen"><section className="panel empty-note">
@@ -27,9 +28,7 @@ export function OverviewPage({ filters, lang, emptyDatabase, onClear }: {
         <p>{t.overviewIntro}</p>
       </header>
       {result.status === "loading" && <p className="empty-note" role="status">{t.loading}</p>}
-      {result.status === "error" && <div className="panel empty-note" role="alert">
-        {t.failed} <button type="button" onClick={() => retry(attempt + 1)}>{t.retry}</button>
-      </div>}
+      {result.status === "error" && <ReadError error={result} lang={lang} area={t.overview} />}
       {result.status === "ready" && (() => {
         const { totals, top_runs, problem_runs, waste_summary, timeseries } = result.data;
         const top = sort === "cost" ? top_runs : problem_runs;
@@ -38,6 +37,7 @@ export function OverviewPage({ filters, lang, emptyDatabase, onClear }: {
             {totals.runs === 0 && <div className="panel empty-note">
               {t.empty} <button type="button" onClick={onClear}>{t.clear}</button>
             </div>}
+            <Problems items={result.data.problems} lang={lang} />
             <section className="kpi-grid" aria-label={t.overview}>
               <article className="panel kpi"><span>{t.totalTokens}</span><strong>{fmtTok(totals.total_tokens)}</strong><small>{fmtInt(totals.turns, lang)} {formatTurnsWord(totals.turns, lang)}</small></article>
               <article className="panel kpi"><span>{t.cacheHit}</span><strong className="text-green">{fmtPct(totals.cache_hit_percent)}</strong><small>{fmtTok(totals.cached_tokens)} {t.cached.toLowerCase()}</small></article>

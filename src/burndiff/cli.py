@@ -30,9 +30,10 @@ from .analysis.quadratic import FlameNode, RunBurn, analyze_run, workflow_runs
 from .demo import FLOW, seed_demo
 from .importers.base import Format, ImportError, import_file
 from .ir.db import connect
+from .ir.outcomes import SIDECAR, Snapshot
 from .ir.repo import Repository
 
-app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
+app = typer.Typer(invoke_without_command=True, pretty_exceptions_show_locals=False)
 console = Console()
 error_console = Console(stderr=True)
 DEFAULT_DB = Path("~/.burndiff/burndiff.db")
@@ -60,22 +61,100 @@ def _show_version(value: bool) -> None:
         raise typer.Exit()
 
 
+@app.command("mcp")
+def mcp_command(
+    ctx: typer.Context,
+    run_id: Annotated[int, typer.Option("--run", min=1)],
+    db: DatabaseOption = None,
+) -> None:
+    """Serve read-only stdio tools for one local run; defaults to local history."""
+    from .mcp import stdio
+
+    try:
+        if db is None and ctx.find_root().get_parameter_source("db") == ParameterSource.COMMANDLINE:
+            db = ctx.obj
+        stdio(db or Path.home() / ".burndiff/local/history.db", run_id)
+    except (LookupError, OSError, sqlite3.Error, OverflowError):
+        _fail("Run unavailable. Check --db and --run.")
+
+
+@app.command("storage")
+def storage_command(
+    ctx: typer.Context,
+    action: str,
+    db: DatabaseOption = None,
+    run: int | None = None,
+    dry_run: bool = False,
+    confirm: str | None = None,
+    policy: str | None = None,
+):
+    """stats, analyze, optimize, archive/restore/pin/unpin --run ID, cleanup, gc, configure --policy JSON."""
+    from fastapi import HTTPException
+
+    from .web.storage import Action, Policy, Storage
+
+    path = (db or ctx.obj).expanduser()
+    if not path.is_file():
+        raise _fail("Database not found")
+    try:
+        storage = Storage(path)
+        if action == "configure":
+            settings = Policy.model_validate(
+                {**storage.policy.model_dump(), **json.loads(policy or "{}")}
+            )
+            if not dry_run:
+                storage.save(settings)
+            result = settings.model_dump()
+        else:
+            preview = dry_run or (action in ("cleanup", "gc") and not confirm)
+            result = storage.action(
+                Action(action=action, run=run, dry_run=preview, confirm=confirm)
+            )
+        typer.echo(json.dumps(result, ensure_ascii=False))
+    except (OSError, ValueError, TypeError, sqlite3.Error, HTTPException) as exc:
+        raise _fail(f"Storage operation failed: {exc}") from exc
+
+
 @app.callback()
 def options(
     ctx: typer.Context,
     db: GlobalDatabaseOption = None,
+    no_open: NoOpenOption = False,
     version: Annotated[
         bool, typer.Option("--version", "-V", is_eager=True, callback=_show_version)
     ] = False,
 ) -> None:
     """Capture, import and inspect local agent traces."""
     ctx.obj = db or DEFAULT_DB
+    if ctx.invoked_subcommand is None:
+        from .web.local import launch
+
+        try:
+            launch(open_browser=not no_open)
+        except (OSError, sqlite3.Error, ValueError):
+            _fail("Cannot start locally. Check ~/.burndiff/local and loopback access.")
+
+
+@app.command()
+def doctor(
+    source: Annotated[list[Format] | None, typer.Option(help="Repeat for more agents.")] = None,
+    days: Annotated[int, typer.Option(min=1, max=3650)] = 7,
+) -> None:
+    """Analyze recent local turns once, without changing your database or watcher."""
+    from .doctor import diagnose
+
+    try:
+        typer.echo(diagnose(source or [Format.AUTO], days))
+    except (OSError, sqlite3.Error, ValueError, OverflowError):
+        _fail("Could not analyze local data. Check permissions and transcript format.")
 
 
 @app.command("import")
 def import_command(
     ctx: typer.Context,
-    path: Annotated[Path, typer.Argument(help="Path to a JSONL transcript.")],
+    kandev: Annotated[bool, typer.Option("--kandev", help="Match local sidecar by transcript task/session IDs.")] = False,
+    path: Annotated[Path | None, typer.Argument(help="Path to a JSONL transcript.")] = None,
+    metadata: Annotated[Path | None, typer.Option(help="Read Kandev/GitLab snapshot JSON.")] = None,
     source: Annotated[Format, typer.Option("--format")] = Format.AUTO,
     prefer_full: Annotated[
         bool,
@@ -90,7 +169,17 @@ def import_command(
     run: Annotated[str | None, typer.Option("--run")] = None,
 ) -> None:
     """Import one JSONL transcript."""
+    if kandev and (metadata or not path):
+        _fail("--kandev requires a transcript and excludes --metadata.")
     try:
+        snapshot = Snapshot.read(metadata) if metadata else None
+        if path is None:
+            if snapshot is None:
+                _fail("Supply a transcript or --metadata.")
+            with closing(connect(db or ctx.obj)) as conn:
+                snapshot.save(conn)
+            console.print("Imported outcome metadata.")
+            return
         tags = {
             key: value
             for key, value in (
@@ -118,8 +207,27 @@ def import_command(
             result = import_file(
                 Repository(conn), path, source, prefer_full=prefer_full, tags=tags
             )
+            if kandev:
+                row = conn.execute(
+                    "SELECT meta_json FROM runs WHERE id=?", (result.run_id,)
+                ).fetchone()
+                tags = json.loads(row[0] or "{}").get("tags", {})
+                pair = (tags.get("kandev_task_id"), tags.get("kandev_session_id"))
+                try:
+                    snapshot = Snapshot.read(SIDECAR).matching({pair}) if all(pair) else None
+                    console.print(
+                        "Kandev sidecar matched."
+                        if snapshot and snapshot.tasks
+                        else "No matching Kandev task/session."
+                    )
+                except (OSError, ValueError):
+                    error_console.print("Kandev sidecar unavailable; metadata incomplete.")
+            if snapshot:
+                snapshot.save(conn)
     except ImportError as exc:
         _fail(str(exc))
+    except ValueError:
+        _fail("Invalid or unavailable outcome metadata.")
     except OSError:
         _fail("Could not read the transcript or open the database path.")
     except sqlite3.Error:
@@ -135,6 +243,8 @@ def import_command(
 @app.command()
 def watch(
     ctx: typer.Context,
+    kandev: Annotated[bool, typer.Option("--kandev", help="Follow local sidecar by transcript task/session IDs.")] = False,
+    metadata: Annotated[Path | None, typer.Option(help="Follow Kandev/GitLab snapshot JSON.")] = None,
     path: Annotated[
         list[Path] | None,
         typer.Option(help="JSONL file or directory. Repeat for more paths."),
@@ -170,6 +280,40 @@ def watch(
 
     if not isfinite(interval) or interval <= 0:
         _fail("--interval must be a positive number.")
+    if kandev and metadata:
+        _fail("Choose --kandev or --metadata.")
+    if kandev:
+        metadata = SIDECAR
+    if metadata and not path:
+        _fail("Select transcript paths explicitly with --path when watching metadata.")
+    if metadata and metadata.expanduser().resolve() == state.expanduser().resolve():
+        _fail("Watch state and metadata paths must be different.")
+
+    previous = None
+
+    def sync_metadata(watcher):
+        nonlocal previous
+        try:
+            if kandev and not watcher.pairs:
+                return
+            snapshot = Snapshot.read(metadata)
+            if kandev:
+                snapshot = snapshot.matching(watcher.pairs)
+                if not snapshot.tasks:
+                    return
+            if snapshot == previous:
+                return
+            if target is None:
+                snapshot.save(conn)
+            else:
+                client.post(
+                    url.copy_with(path=url.path + "/metadata"),
+                    content=snapshot.model_dump_json(exclude_none=True, exclude_unset=True),
+                ).raise_for_status()
+            previous = snapshot
+        except (ValueError, OSError, httpx.HTTPError):
+            raise WatchError("Outcome metadata unavailable or rejected.") from None
+
     global_db = (
         ctx.find_root().get_parameter_source("db") == ParameterSource.COMMANDLINE
     )
@@ -198,12 +342,14 @@ def watch(
                     Watcher(
                         state, str(url), lambda batch: send_remote(client, url, batch),
                         follow=not once,
+                        kandev=kandev,
                     ),
                     path or [],
                     source,
                     interval,
                     once,
                     report_error,
+                    sync_metadata if metadata else None,
                 )
         else:
             database = (db or ctx.obj).expanduser().resolve()
@@ -220,12 +366,14 @@ def watch(
                         f"{database}:{stat.st_dev}:{stat.st_ino}",
                         repo.upsert_watch_batch,
                         follow=not once,
+                        kandev=kandev,
                     ),
                     path or [],
                     source,
                     interval,
                     once,
                     report_error,
+                    sync_metadata if metadata else None,
                 )
     except (OSError, sqlite3.Error, WatchError) as exc:
         report_error(exc)

@@ -38,6 +38,7 @@ from .pricing import (
     resolve_bust_cost,
     resolve_turn_cost,
 )
+from .problems import overview_problems, problem_order
 from .quadratic import (
     WORKFLOW_RUNS_SQL,
     WorkflowRun,
@@ -45,6 +46,7 @@ from .quadratic import (
     attribution_denominators,
     attribution_rate,
     group_workflow_runs,
+    run_turn_pairs,
 )
 
 _THRESHOLDS = tuple(sorted({threshold for threshold, _ in _LONG_CONTEXT.values()}))
@@ -93,7 +95,9 @@ def backfill_block_tokens(conn: sqlite3.Connection) -> int:
         (last_id,),
     ).fetchall():
         last_id = rows[-1]["id"]
-        updates = [(measured(row["blob_id"]), row["id"], row["blob_id"]) for row in rows]
+        updates = [
+            (measured(row["blob_id"]), row["id"], row["blob_id"]) for row in rows
+        ]
         with conn:
             count += conn.executemany(
                 """
@@ -247,6 +251,7 @@ class Projection:
     full_costs: tuple[float | None, float | None] = (0.0, 0.0)
     waste_tokens: int = 0
     waste_cost: dict = field(default_factory=dict)
+    issues: list = field(default_factory=list)
     waste_basis: bytes = b""
     hours: dict[str, list[Hour]] = field(default_factory=dict)
     overlay: bool = False
@@ -263,6 +268,7 @@ class Projection:
                 self.full_costs,
                 self.waste_tokens,
                 self.waste_cost,
+                self.issues,
             ]
         )
 
@@ -271,7 +277,7 @@ class Projection:
         run, *summary = json.loads(row["summary"])
         run["run_ids"] = tuple(run["run_ids"])
         run["sources"] = tuple(run["sources"])
-        return cls(WorkflowRun(**run), *summary, row["waste_basis"])
+        return cls(WorkflowRun(**run), *summary, waste_basis=row["waste_basis"])
 
 
 def _hours(turns: list[tuple]) -> dict[str, list[Hour]]:
@@ -296,13 +302,23 @@ def _price_resolver(catalog):
     return resolve
 
 
-def _waste_projection(conn, run, catalog, canonical, *, use_cache, turn_ids=None):
+def _waste_projection(
+    conn, run, catalog, canonical, *, use_cache, turn_ids=None, issues=None, pairs=None
+):
     if not canonical:
         return 0, CostAccumulator(), b""
     current = CostAccumulator()
     saved = {}
     burn = analyze_run(conn, run, catalog, use_cache=use_cache, turn_ids=turn_ids)
-    _, _, waste = _findings(burn, total_costs=current, saved_by_block=saved)
+    waste_blocks = set()
+    _, _, waste = _findings(
+        burn, waste_blocks, total_costs=current, saved_by_block=saved
+    )
+    if issues is not None:
+        sources = {row["id"]: (row, paired) for row, paired in canonical}
+        for item in overview_problems(conn, burn, waste_blocks, pairs):
+            row, paired = sources[item["turn_id"]]
+            issues.append((row["source"], paired, row["model"], row["timestamp"], item))
     raw = {row["id"]: row for row, _ in canonical}
     basis = []
     for session in burn.sessions:
@@ -363,7 +379,9 @@ def _reprice_waste(basis: bytes, catalog: PricingCatalog) -> CostAccumulator:
 
 
 def _project(conn, run, created_at, catalog, key, *, waste, use_cache):
-    canonical = canonical_turns(workflow_turns(conn, run))
+    rows = workflow_turns(conn, run)
+    pairs = run_turn_pairs(rows)
+    canonical = canonical_turns(rows, pairs)
     models = sorted({row["model"] for row, _ in canonical if row["model"]})
     search = " ".join(
         [
@@ -393,7 +411,13 @@ def _project(conn, run, created_at, catalog, key, *, waste, use_cache):
     )
     if waste:
         tokens, costs, basis = _waste_projection(
-            conn, run, catalog, canonical, use_cache=use_cache
+            conn,
+            run,
+            catalog,
+            canonical,
+            use_cache=use_cache,
+            issues=projection.issues,
+            pairs=pairs,
         )
         projection.waste_tokens, projection.waste_cost, projection.waste_basis = (
             tokens,
@@ -675,6 +699,7 @@ def _query(
 
     resolve = _price_resolver(catalog)
 
+    highlights = []
     for entry in projections:
         run = entry.run
         if (hide_noise and (run.run_kind == "background" or entry.count == 1)) or (
@@ -738,6 +763,17 @@ def _query(
             "last_turn_at": last,
         }
         if waste:
+            seen = set()
+            for origin, paired, name, instant, item in entry.issues:
+                if source and source != origin and not (paired and source == "codex"):
+                    continue
+                if model and model != name:
+                    continue
+                if cutoff and ((date := timestamp(instant)) is None or date < cutoff):
+                    continue
+                if item["kind"] not in seen:
+                    highlights.append(item)
+                    seen.add(item["kind"])
             total.merge(budget)
             sessions_count += len(sessions)
             if selected == entry.count:
@@ -796,6 +832,7 @@ def _query(
             savings.add_cost(None, turns=costs.unpriced_turns)
         summaries.append(summary)
     return summaries, {
+        "problems": sorted(highlights, key=problem_order)[:10],
         "totals": {
             **total.payload(),
             "runs": len(summaries),

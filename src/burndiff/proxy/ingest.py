@@ -295,6 +295,10 @@ def ingest(
         else:
             usage = Usage(source="truncated")
     model = capture.usage.model or (request or {}).get("model") or path_model
+    reasoning = (request or {}).get("reasoning")
+    effort = reasoning.get("effort") if isinstance(reasoning, dict) else (request or {}).get("reasoning_effort")
+    if isinstance(effort, str) and effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        meta["reasoning_effort"] = effort
     model = model if isinstance(model, str) else None
     if provider == "anthropic":
         meta["cache_ttl_seconds"] = anthropic_ttl(request or {}, meta)
@@ -349,5 +353,17 @@ def ingest(
         meta=meta,
         cost_usd=cost_usd(model, usage, meta.get("cache_write_1h_tokens", 0), catalog),
     )
+    from burndiff.ir.packing import image_metadata
+    from burndiff.web.storage import Storage
+
+    fresh = not db.expanduser().exists()
+    if Storage(db.expanduser()).policy.image_metadata:
+        safe_request = image_metadata(safe_request)
+        for block in turn.blocks:
+            block.content = image_metadata(block.content)
     with closing(connect(db)) as conn:
+        if fresh:
+            from burndiff.ir.packing import enable
+
+            enable(conn)
         _store(Repository(conn), turn, safe_request, classification, run_key, catalog)

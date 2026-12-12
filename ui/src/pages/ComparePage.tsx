@@ -1,3 +1,4 @@
+import { ReadError } from "../components/ReadError";
 import { useId, useMemo, useState } from "react";
 import { type Comparison, type Run, type Statistic, useResource } from "../api";
 import { Flamegraph } from "../components/Flamegraph";
@@ -499,9 +500,7 @@ export function ComparePage({ runs, lang }: Props) {
       ) : null}
 
       {hasEnoughInScope && cmpRes.status === "error" ? (
-        <p className="alert-banner" role="alert">
-          {t.errorCompare} {cmpRes.message}
-        </p>
+        <ReadError error={cmpRes} lang={lang} area={t.errorCompare} />
       ) : null}
 
       {hasEnoughInScope && cmp ? (

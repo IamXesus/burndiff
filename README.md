@@ -8,6 +8,49 @@ find repeated work, investigate cache busts, and compare workflow versions.
 Runs are stored in a local SQLite database. Imports, reports, and the demo work
 offline.
 
+[Deliveries and cost per verified release](docs/outcomes.md): optional offline
+Kandev/GitLab export, local consent, remote collector and task links.
+
+[Burndiff for bb](plugins/burndiff/README.md) is an optional thread action for reported usage and local profiler links.
+
+## Standalone desktop (candidate builds)
+
+No installed Python, Node or Docker needed. These are unsigned candidates, not a
+published release. See [build targets and checks](docs/desktop.md). Choose a trusted
+archive matching your OS and CPU. Compare its SHA-256 with the adjacent `.sha256`
+before extracting the **whole** archive to a new folder:
+
+- Windows x64: `Get-FileHash .\burndiff-windows-x64.zip`, extract in Explorer,
+  then run `.\burndiff\burndiff.exe` in PowerShell.
+- macOS arm64/x64: `shasum -a 256 -c burndiff-macos-arm64.tar.gz.sha256`,
+  `tar -xzf burndiff-macos-arm64.tar.gz`, then `./burndiff/burndiff` (Intel: replace `arm64` with `x64`).
+- Linux x64/arm64: `sha256sum -c burndiff-linux-x64.tar.gz.sha256`,
+  `tar -xzf burndiff-linux-x64.tar.gz`, then `./burndiff/burndiff` (ARM: replace `x64` with `arm64`).
+
+Do not bypass OS security warnings. The local browser opens on loopback; use
+`--no-open` and the printed URL if needed. No network is needed after extraction.
+Stop with Ctrl+C in the terminal and wait for shutdown; closing the tab does not stop watching.
+For upgrades, stop first, back up `~/.burndiff/local/` and keep the previous program folder.
+To uninstall, remove the extracted folder. Keep the data folder to retain history,
+or remove it separately only after backup if you want to forget history, settings
+and replay protection. Never delete the original agent directories.
+
+**Storage** controls future personal imports. Light retains metrics, hashes and
+metadata but no block text or target paths; path and content analysis is limited.
+Balanced (fresh default) also keeps paths and 200-character excerpts. Full keeps
+compressed scrubbed blocks. Titles, metadata and excerpts can still be sensitive.
+Existing unconfigured databases keep Full with both limits off. Changing mode does
+not rewrite history. New defaults: 90 days and 1024 MiB; zero disables each limit.
+The size threshold pauses imports between batches, not a hard disk quota. SQLite
+indexes, WAL and in-flight writes can exceed it. Save and preview, then explicitly
+confirm to remove block detail from local runs whose last turn has expired; if full and none
+expired, review one oldest run at a time. Space is reused, not necessarily returned
+to the OS. Session watermarks skip pruned turns even on replay. Original logs stay
+untouched. Docker, remote ingest and the optional `ui` server keep their existing behavior.
+
+See [Storage: analysis, optimization and rollback](docs/storage.md) for the local dashboard,
+CLI, archive and pin controls, image and JSONL options, and synthetic measurements.
+
 ## Quick start
 
 Download the wheel from the `python-distributions` CI artifact or build it from
@@ -30,6 +73,51 @@ Compare. Use `demo --no-open` to start the server without opening a browser, or
 and `--db`. Reload the page after importing or capturing a run.
 
 ![Overview with token usage, cache hits, cost, cache busts, and run rankings](docs/overview-dark.png)
+
+### Local startup without Docker
+
+Use the wheel **built from this checkout**, not a registry release. With uv and
+Python 3.12+ installed, first run one of these commands (or use `burndiff`
+directly after installing the wheel):
+
+```sh
+uvx --from ./dist/burndiff-0.3.2-py3-none-any.whl burndiff
+uvx --from ./dist/burndiff-0.3.2-py3-none-any.whl burndiff doctor --source codex --source claude --days 7
+```
+
+No registration, proxy or agent changes. Open the printed `127.0.0.1` URL if
+the browser does not open (`--no-open` skips it). Port 8788 falls back to a
+free port. Only filenames are discovered until you allow access. Select Codex,
+Claude Code or Antigravity and an initial lookback (7 days by default). A zero
+count can mean a missing or inaccessible directory. Check permissions or start
+a new agent session. Parsing may read older lines for context; only turns with
+an explicit time zone from the cutoff onward enter the local database.
+
+The foreground watcher resumes on subsequent launches. Ctrl+C stops it and
+the UI; closing a tab does not. No telemetry or remote forwarding. Protect
+`~/.burndiff/local/`: it stores consent, cursor and SQLite data including
+potentially sensitive text, separately from `--db` and standalone `watch`.
+To choose again, stop burndiff and move this directory aside. To uninstall,
+use `pip uninstall burndiff` for a pip install and remove the local directory
+only if you no longer need its data. `uvx` and `npx` use caches, not a global install.
+
+`doctor` explicitly requests a one-time scan with no server or saved state.
+Repeat `--source` or omit it for all agents. The report excludes future and
+undated turns. Unknown model prices are not zero; replay estimates are not
+invoices. A warm local check took 0.43 s including Python startup: one synthetic
+Antigravity JSONL with three `PLANNER_RESPONSE` records aged 8, 2 and 1 days,
+each with 4,000 input and 10 output tokens (two included; target under 60 s).
+
+Optional local launcher (Node 18+, npm, uvx and a trusted local wheel; no
+published npm command). Prime uv's dependency cache first. The launcher
+does not download Python or binaries. A cold installation needs network access
+or a prepopulated cache with a compatible Python and all dependencies.
+
+```sh
+npm pack ./npm --pack-destination dist
+BURNDIFF_WHEEL="$PWD/dist/burndiff-0.3.2-py3-none-any.whl" \
+  npx --offline --yes --package=./dist/burndiff-local-0.3.2.tgz burndiff-local doctor
+```
 
 ### Docker Compose
 
@@ -136,6 +224,29 @@ Keep each `turn_index` stable across retries and include each block's
 `token_count` when known. The response includes `run_id`, `accepted_turns`,
 `max_turn_index`, and `last_turn_blocks`. The accepted count includes newly
 inserted turns and turns whose block lists grew.
+
+### Live diagnostics (off by default)
+
+In the loopback app (`burndiff`), open a run and choose **Start live diagnostics**.
+Only this panel refreshes every five seconds. Stop it or leave the trace to end
+polling. Reconnects replace the snapshot rather than appending alerts. There is
+no agent control, task update or outbound notification.
+
+The panel checks the most recently appended session of the selected run, not
+other runs in its workflow. It checks the last 16 turns and up to 64 trailing
+blocks per turn. It shows one example per category: two successful reads of
+the same path, three consecutive identical tool calls (or failures without
+arguments), and confirmed provider cache drops. Missing paths in light storage
+prevent read matching. Estimates cannot confirm a cache drop.
+
+For a local MCP client, launch `burndiff mcp --run 42` over stdio (protocol
+`2025-11-25`). Replace 42 with the numeric run ID. The default database is
+`~/.burndiff/local/history.db`; pass `--db PATH` to select another file.
+`current_burn`, `hotspots` (top five, zero-based indices) and `cache_health`
+take no arguments and read the same recent window, not lifetime totals.
+Responses contain counts only, no transcript text, paths or tool arguments.
+Requests are limited to 16 KiB and replies to 4 KiB per line. The client
+chooses what to do with these numbers; use a trusted local client.
 
 ## Capture model calls
 
@@ -253,9 +364,34 @@ and light themes. The screenshots use synthetic data.
 
 ![Runs table with source, model, and period filters](docs/runs-dark.png)
 
+**What to check** links from Overview to the recorded turn or operation. It
+prioritizes failed tools and model requests over cache drops and heuristic
+estimates. An exit code is not a root cause. **Retry read** repeats only the
+failed dashboard GET, never a command or model request.
+
+In **Context X-Ray**, select a turn and expand a category to see each block's
+first and last turn in that session. Recorded compactions start new intervals.
+System/developer roles, explicit instruction headers and recognized file reads
+such as `SKILL.md` are clues, not proof that a skill ran. Missing history,
+unrecorded compactions and tokenizer differences can leave unattributed input
+or estimates above reported usage. This is not an exact prompt or a measure of waste.
+
+In **What-if**, set a token cap per successful tool result or remove duplicate
+reads. Reset restores the baseline. Deduplication requires matching paths,
+tools, arguments and recorded content, with the original still live throughout
+the repeat. Redacted content and uncertain batch fragments are not proof.
+Each turn applies the reduction once, proportionally to regular and cached
+input, until expiry or compaction. Cache writes, output and price tiers stay
+fixed. Missing prices remain unknown. This local estimate never reruns a model,
+changes a recording or guarantees the same answer.
+
+When a rule affects a result, open **Verify against deliveries** and select a
+follow-up revision. [Offline example and report criteria](docs/outcomes.md#verification)
+show how to export the projection and measured outcomes without trace content.
+
 Open a run to see its Waterfall, Flamegraph, and Findings views. The Waterfall
 groups turns and tool operations by stage and session. Select a row to inspect
-token and cost breakdowns, sanitized previews, or available cache diffs.
+token and cost breakdowns, block metadata, or available cache diffs.
 With focus in the Waterfall, use `↑` and `↓` to navigate, `E` to expand all,
 `W` to collapse all, and `Esc` to close the Inspector.
 

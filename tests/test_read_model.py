@@ -50,6 +50,30 @@ def _write(repo, run, index, instant, *, model="gpt-5.2", session="one"):
     )
 
 
+def test_v1_projection_is_rebuilt_with_problem_links(tmp_path):
+    db = tmp_path / "upgrade.db"
+    catalog = load_pricing()
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("proxy", "upgrade", "Fixture")["id"]
+        _write(repo, run, 0, None)
+        _write(repo, run, 1, None)
+        read_model.sync_read_model(conn, catalog)
+        with conn:
+            conn.execute(
+                "UPDATE workflow_summaries SET summary = json_remove(summary, '$[9]')"
+            )
+            conn.execute("PRAGMA user_version = 1")
+    with closing(connect(db)) as conn:
+        assert read_model.sync_read_model(conn, catalog) == 1
+        data = read_model.query_overview(conn, catalog, None, None, "all", False)
+        assert data["totals"]["turns"] == 2
+        assert data["problems"][0]["kind"] == "cache"
+        assert data["problems"][0]["number"] == 2
+    with closing(connect(db)) as conn:
+        assert read_model.sync_read_model(conn, catalog) == 0
+
+
 def test_materialized_queries_match_reference_at_the_exact_hour_cutoff(
     tmp_path, monkeypatch
 ):

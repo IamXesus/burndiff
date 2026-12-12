@@ -167,6 +167,7 @@ def read_turns(
 ) -> Iterator[Turn | None]:
     session = Session()
     model = None
+    effort = None
     provider = "openai"
     task_turn_id = None
     current = None
@@ -193,6 +194,7 @@ def read_turns(
             provider = string(data.get("model_provider")) or provider
         elif kind == "turn_context":
             model = string(data.get("model")) or model
+            effort = string(data.get("effort"))
             task_turn_id = string(data.get("turn_id"))
         elif kind == "compacted":
             if current is None:
@@ -234,6 +236,9 @@ def read_turns(
             yield current
         context_id = string(data.get("turn_id")) or task_turn_id
         meta = {}
+        observed = string(data.get("reasoning_effort")) or effort
+        if observed in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+            meta["reasoning_effort"] = observed
         if context_id:
             meta["turn_id"] = context_id
         if response_id:

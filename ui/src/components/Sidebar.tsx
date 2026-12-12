@@ -2,7 +2,8 @@ import type { Filters } from "../api";
 import { COPY, DASHBOARD, type Lang, type Theme } from "../i18n";
 
 interface Props {
-  page: "overview" | "runs" | "compare" | "detail" | "legacy";
+  local?: boolean;
+  page: "overview" | "runs" | "compare" | "detail" | "legacy" | "outcomes";
   filters: Filters;
   onFilters: (next: Filters) => void;
   sources: string[];
@@ -13,10 +14,10 @@ interface Props {
   onTheme: () => void;
 }
 
-export function Sidebar({ page, filters, onFilters, sources, models, lang, theme, onLang, onTheme }: Props) {
+export function Sidebar({ local, page, filters, onFilters, sources, models, lang, theme, onLang, onTheme }: Props) {
   const t = DASHBOARD[lang];
   const active = page === "detail" || page === "legacy" ? "runs" : page;
-  const nav = [["overview", "▦"], ["runs", "≡"], ["compare", "⇄"]] as const;
+  const nav = [["overview", "▦"], ["runs", "≡"], ["compare", "⇄"], ["outcomes", "↳"]] as const;
   const periods = [
     ["all", t.allTime], ["24h", t.hour24], ["7d", t.day7], ["30d", t.day30],
   ] as const;
@@ -32,8 +33,9 @@ export function Sidebar({ page, filters, onFilters, sources, models, lang, theme
             <span aria-hidden="true">{icon}</span>{t[key]}
           </a>
         ))}
+        {local && <a href="/?local=storage"><span aria-hidden="true">▤</span>{lang === "ru" ? "Хранилище" : "Storage"}</a>}
       </nav>
-      <section className="side-filters" aria-label={t.filters}>
+      {page !== "outcomes" && <section className="side-filters" aria-label={t.filters}>
         <h2>{t.filters}</h2>
         <div className="side-field">
           <label htmlFor="filter-source">{t.source}</label>
@@ -59,7 +61,7 @@ export function Sidebar({ page, filters, onFilters, sources, models, lang, theme
           <input type="checkbox" checked={filters.hideNoise} onChange={(e) => onFilters({ ...filters, hideNoise: e.target.checked })} />
           <span>{t.hideNoise}</span>
         </label>
-      </section>
+      </section>}
       <div className="side-settings">
         <button type="button" onClick={onLang} aria-label={COPY[lang].langToggleLabel}>
           {lang.toUpperCase()}

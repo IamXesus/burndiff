@@ -1,0 +1,28 @@
+{
+  "name": "bb-plugin-burndiff",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "keywords": ["bb-plugin", "profiling", "tokens"],
+  "engines": { "bbPluginSdk": ">=0.6.255 <0.7.0" },
+  "bb": {
+    "name": "Burndiff [Experimental]",
+    "description": "Check reported cost and context for one or two threads, then open a separately imported run in local Burndiff.",
+    "branding": { "icon": "Zap" },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": []
+  },
+  "bbMarketplace": { "category": "memory-and-context" },
+  "scripts": {
+    "test": "node --test snapshot.test.mjs",
+    "typecheck": "tsc --noEmit --strict --skipLibCheck --target es2022 --module nodenext --allowImportingTsExtensions --jsx react-jsx app.tsx server.ts"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/react": "19.3.3",
+    "react": "19.3.1",
+    "sonner": "2.0.8",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,3 +1,4 @@
+import { ReadError } from "./components/ReadError";
 import { useEffect, useState } from "react";
 import { type DashboardMeta, type Filters, type RunSummary, useResource } from "./api";
 import { Sidebar } from "./components/Sidebar";
@@ -6,13 +7,17 @@ import { ComparePage } from "./pages/ComparePage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { RunDetailPage } from "./pages/RunDetailPage";
 import { RunsPage } from "./pages/RunsPage";
+import { OutcomesPage } from "./pages/OutcomesPage";
 
-type Route = { page: "overview" | "runs" | "compare" | "legacy" } | { page: "detail"; id: number };
+type Route = { page: "overview" | "runs" | "compare" | "legacy" } | { page: "detail"; id: number; target?: string } | { page: "outcomes"; task?: string };
 
 function readRoute(): Route {
   const hash = window.location.hash;
-  const run = /^#runs\/(\d+)$/.exec(hash);
-  if (run) return { page: "detail", id: Number(run[1]) };
+  if (hash === "#outcomes" || hash.startsWith("#outcomes?")) {
+    return { page: "outcomes", task: new URLSearchParams(hash.split("?")[1]).get("task") ?? undefined };
+  }
+  const run = /^#runs\/(\d+)(?:\/(turn:\d+|op:\d+:\d+))?$/.exec(hash);
+  if (run) return { page: "detail", id: Number(run[1]), target: run[2] };
   if (hash === "#runs") return { page: "runs" };
   if (hash === "#compare") return { page: "compare" };
   if (hash === "#profiler") return { page: "legacy" };
@@ -94,21 +99,25 @@ export function App() {
         document.getElementById("main-content")?.focus();
       }}>{COPY[lang].skipToContent}</a>
       <Sidebar page={route.page} filters={filters} onFilters={setFilters}
+        local={facets?.local}
         sources={facets?.sources ?? EMPTY_FACETS} models={facets?.models ?? EMPTY_FACETS} lang={lang} theme={theme}
         onLang={() => setLang((value) => value === "en" ? "ru" : "en")}
         onTheme={() => setTheme((value) => value === "dark" ? "light" : "dark")} />
       <main id="main-content" className={id !== undefined ? "main-shell trace-shell" : "main-shell"} tabIndex={-1}>
+        {meta.status === "error" && <ReadError error={meta} lang={lang} area={lang === "ru" ? "Фильтры" : "Filters"} />}
+        {needsRuns && runs.status === "error" && <ReadError error={runs} lang={lang} area={t.runs} />}
         {route.page === "overview" && <OverviewPage filters={filters} lang={lang}
           emptyDatabase={facets?.has_runs === false}
           onClear={() => setFilters(DEFAULT_FILTERS)} />}
         {route.page === "runs" && <RunsPage filters={filters} lang={lang} onClear={() => setFilters(DEFAULT_FILTERS)} />}
+        {route.page === "outcomes" && <OutcomesPage key={route.task} task={route.task} lang={lang} />}
         {route.page === "compare" && (runs.status === "ready" ? (
           <div className="screen"><ComparePage runs={compareRuns} lang={lang} /></div>
-        ) : <p className="screen" role={runs.status === "error" ? "alert" : "status"}>{runs.status === "error" ? t.failed : t.loading}</p>)}
-        {id !== undefined && <RunDetailPage key={id} runId={id} lang={lang} />}
-        {route.page === "legacy" && id === undefined &&
-          <p className="screen" role={runs.status === "error" ? "alert" : "status"}>
-            {runs.status === "ready" ? t.empty : runs.status === "error" ? t.failed : t.loading}
+        ) : runs.status === "loading" && <p className="screen" role="status">{t.loading}</p>)}
+        {id !== undefined && <RunDetailPage key={id} runId={id} local={facets?.local} lang={lang} target={route.page === "detail" ? route.target : undefined} />}
+        {route.page === "legacy" && id === undefined && runs.status !== "error" &&
+          <p className="screen" role="status">
+            {runs.status === "ready" ? t.empty : t.loading}
           </p>}
       </main>
     </div>

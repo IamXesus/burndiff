@@ -326,6 +326,61 @@ function traceOf(run: RunDetail, turns: TimelineTurn[]): Trace {
 
 const FILTERS = "period=all&hide_noise=true";
 
+test.each([
+  ["network", "No network response"], ["http", "HTTP 503"], ["invalid", "Unexpected response format"],
+  ["shape", "Unexpected response format"],
+])("redacts %s failures and retries only the overview GET", async (kind, expected) => {
+  const user = userEvent.setup();
+  const path = `/api/overview?${FILTERS}`;
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    calls.push(`${init?.method ?? "GET"} ${url}`);
+    if (url === "/api/meta") return Response.json({ has_runs: true, sources: [], models: [] });
+    if (calls.filter(call => call === `GET ${path}`).length > 1) return Response.json(toOverview(listed()));
+    if (kind === "network") throw new Error("private-network");
+    if (kind === "invalid") return new Response("private-parse");
+    return Response.json({ detail: "private-response" }, { status: kind === "http" ? 503 : 200 });
+  });
+  render(<App />);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain(expected);
+  expect(document.body.textContent).not.toContain("private-");
+  await user.click(within(alert).getByRole("button", { name: "Retry read" }));
+  await screen.findByRole("heading", { name: "Top runs" });
+  expect(calls.sort()).toEqual(["GET /api/meta", `GET ${path}`, `GET ${path}`]);
+});
+
+test("links a failed operation to its turn and separates skills across compaction", async () => {
+  const user = userEvent.setup();
+  const first = makeTurn({ id: 21, turn_index: 0 });
+  const second = makeTurn({ id: 22, turn_index: 1 });
+  const trace = traceOf(baseRun, [first, second]);
+  const turns = trace.root.children[0].children[0].children;
+  Object.assign(turns[0], { session_id: 3, turn_index: 0, input_tokens: 100, children: [
+    { type: "op", id: "op:21:0", turn_id: 21, label: "Read", kind: "file_read", category: "skills",
+      direct_tokens: 17, last_seen_turn: 0, preview: "private-skill", children: [] },
+  ] });
+  Object.assign(turns[1], { session_id: 3, turn_index: 1, input_tokens: 40, is_compaction: true, children: [
+    { type: "op", id: "op:22:0", turn_id: 22, label: "exec_command", kind: "tool_result", category: "results",
+      direct_tokens: 10, last_seen_turn: 1, is_error: true, preview: "private-output", children: [] },
+  ] });
+  trace.problems = [{ kind: "command", run_id: 1, turn_id: 22, session_id: 3, number: 2, target: "op:22:0", code: 7 }];
+  mockApi({ "/api/runs": [listed()], [`/api/overview?${FILTERS}`]: { ...toOverview(listed()), problems: trace.problems },
+    "/api/runs/1/trace": trace, "/api/turns/22/detail?previews=false": { overview: makeDiff(second), blocks: [], cache_diff: {} },
+    "/api/turns/21/detail?previews=false": { overview: makeDiff(first), blocks: [], cache_diff: {} } });
+  render(<App />);
+  await user.click(await screen.findByRole("link", { name: /Session 3 · Turn 2/ }));
+  await waitFor(() => expect(document.activeElement?.getAttribute("data-trace-entry")).toBe("op:22:0"));
+  expect(document.body.textContent).not.toContain("private-");
+  await user.click(screen.getByRole("button", { name: "Context X-Ray" }));
+  expect(screen.queryByText("Skills · 17")).toBeNull();
+  expect(screen.getByText("Unattributed").nextElementSibling?.textContent).toBe("30");
+  await user.selectOptions(screen.getByRole("combobox", { name: "Turn" }), "turn:21");
+  expect(screen.getByText("Skills · 17")).toBeTruthy();
+  expect(screen.getByText("Unattributed").nextElementSibling?.textContent).toBe("83");
+  expect(document.body.textContent).not.toContain("private-");
+});
+
 test("breaks tokens into four non-overlapping buckets and opens a run from Overview", async () => {
   const run = { ...listed(), total_tokens: 14160, cached_tokens: 0, uncached_non_bust_tokens: 6000,
     bust_budget_tokens: 8000, output_tokens: 160, cost_partial: true };
@@ -334,7 +389,7 @@ test("breaks tokens into four non-overlapping buckets and opens a run from Overv
     "/api/runs": [run],
     [`/api/overview?${FILTERS}`]: toOverview(run),
     "/api/runs/1/trace": traceOf(baseRun, [turn]),
-    "/api/turns/1/detail": { overview: makeDiff(turn), blocks: [], cache_diff: {} },
+    "/api/turns/1/detail?previews=false": { overview: makeDiff(turn), blocks: [], cache_diff: {} },
   });
   const user = userEvent.setup();
   render(<App />);
@@ -362,10 +417,10 @@ test("resolves legacy #profiler and inspects overlapping turn indices by global 
   const api = mockApi({
     "/api/runs": [background, listed()],
     "/api/runs/1/trace": traceOf(baseRun, [first, confirmed, drift]),
-    "/api/turns/11/detail": { overview: makeDiff(first), blocks: [], cache_diff: {} },
-    "/api/turns/12/detail": { overview: makeDiff(confirmed), blocks: [],
+    "/api/turns/11/detail?previews=false": { overview: makeDiff(first), blocks: [], cache_diff: {} },
+    "/api/turns/12/detail?previews=false": { overview: makeDiff(confirmed), blocks: [],
       cache_diff: { json_path: "$.cachedContent", unified_diff: "-demo-a\n+demo-b" } },
-    "/api/turns/16/detail": { overview: makeDiff(drift), blocks: [],
+    "/api/turns/16/detail?previews=false": { overview: makeDiff(drift), blocks: [],
       cache_diff: { json_path: "$.system[0]", unified_diff: "-example\n+revised example" } },
   });
   const user = userEvent.setup();
@@ -396,7 +451,7 @@ test("resolves legacy #profiler and inspects overlapping turn indices by global 
   await user.click(within(inspector).getByRole("button", { name: "Overview" }));
   expect(within(inspector).getByText("Total spend").nextElementSibling?.textContent).toBe("—");
   expect(api.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining([
-    "/api/turns/12/detail", "/api/turns/16/detail",
+    "/api/turns/12/detail?previews=false", "/api/turns/16/detail?previews=false",
   ]));
 });
 
@@ -799,7 +854,7 @@ test("opens Findings and Icicle, scopes shortcuts, and keeps the skip link on Co
   mockApi({
     "/api/runs": [listed(run), listed(other)],
     "/api/runs/1/trace": traceOf(run, [first]),
-    "/api/turns/16/detail": { overview: makeDiff(first), blocks: [], cache_diff: {} },
+    "/api/turns/16/detail?previews=false": { overview: makeDiff(first), blocks: [], cache_diff: {} },
     "/api/compare?a=v1&b=v2&flow=kandev-mvp": {
       flow: "kandev-mvp", mode: "single", a_ref: "v1", b_ref: "v2",
       a_run_ids: [1], b_run_ids: [2], a: baseMetrics, b: baseMetrics, delta: { total_tokens: 0 },

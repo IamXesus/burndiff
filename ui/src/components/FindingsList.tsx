@@ -16,7 +16,6 @@ interface FindingCardItem {
   dotColor: string;
   title: string;
   detail: string;
-  preview: string;
   savedTokens: number;
   savedCostUsd: number | null;
 }
@@ -43,7 +42,6 @@ export function FindingsList({ findings, activeStage, lang }: Props) {
         lang === "ru"
           ? `Блок размером ${fmtInt(direct, lang)} ток повторялся на ${turns} ходах (${fmtInt(item.quadratic_tokens, lang)} квадр. ток${item.run_percent ? `, ${fmtPct(item.run_percent)} прогона` : ""}).`
           : `A ${fmtInt(direct, lang)}-token block persisted across ${turns} turns (${fmtInt(item.quadratic_tokens, lang)} quadratic tok${item.run_percent ? `, ${fmtPct(item.run_percent)} of run` : ""}).`,
-      preview: item.preview,
       savedTokens: item.saved_tokens,
       savedCostUsd: item.saved_cost_usd,
     });
@@ -73,7 +71,6 @@ export function FindingsList({ findings, activeStage, lang }: Props) {
         lang === "ru"
           ? `Файл повторно читался на этапах: ${stagesText}${reasonText}. Повторные чтения удерживают дубликаты в контексте на ${item.turns} ходах.`
           : `File re-read in ${stagesText}${reasonText}, keeping duplicate contents alive across ${item.turns} turns.`,
-      preview: item.preview || item.target_path,
       savedTokens: item.saved_tokens,
       savedCostUsd: item.saved_cost_usd,
     });
@@ -98,7 +95,6 @@ export function FindingsList({ findings, activeStage, lang }: Props) {
           : item.repeated_args
             ? `Repeated failing tool calls with identical arguments.`
             : `Consecutive failing calls to the same tool.`,
-      preview: item.preview || item.tool_name,
       savedTokens: item.saved_tokens,
       savedCostUsd: item.saved_cost_usd,
     });
@@ -126,7 +122,6 @@ export function FindingsList({ findings, activeStage, lang }: Props) {
         : lang === "ru"
           ? `Все подключённые инструменты вызывались в сессии #${item.session_id}, но определения их схем суммарно занимают ${fmtPct(item.input_percent)} входных токенов.`
           : `All attached tools were invoked in session #${item.session_id}, but their schema definitions account for ${fmtPct(item.input_percent)} of input tokens.`,
-      preview: item.preview || item.unused_tools.join(", "),
       savedTokens: item.saved_tokens,
       savedCostUsd: item.saved_cost_usd,
     });
@@ -162,9 +157,6 @@ export function FindingsList({ findings, activeStage, lang }: Props) {
           </div>
           <div className="finding-title">{card.title}</div>
           <div className="finding-detail">{card.detail}</div>
-          {card.preview ? (
-            <div className="finding-preview mono">{card.preview}</div>
-          ) : null}
           {card.savedTokens > 0 ? (
             <div className="finding-save tabular">
               {t.findingSavePrefix} {fmtTok(card.savedTokens)} {t.tokUnit} ·{" "}

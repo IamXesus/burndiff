@@ -129,9 +129,48 @@ def runs(
     return [summarize_slice(entry) for entry in slices]
 
 
+@router.get("/outcomes/task")
+def task_outcome(conn: Db, task_id: str) -> dict:
+    from burndiff.analysis.outcomes import report
+
+    for tree in report(conn)["trees"]:
+        if any(node["task_id"] == task_id for node in tree["tasks"]):
+            return {
+                "root_id": tree["root_id"], "state": tree["state"],
+                "known_usd": tree["known_usd"], "priced": tree["priced"],
+                "calls": tree["calls"], "partial": bool(tree["issues"]),
+                "rework_usd": tree["returns"]["known_usd"],
+                "tasks": [
+                    {
+                        "task_id": node["task_id"],
+                        "attempts": sum(visit["id"] is not None for visit in node["attempts"]),
+                        "known_usd": node["known_usd"],
+                    }
+                    for node in tree["tasks"]
+                ],
+            }
+    raise HTTPException(404, "No matching task")
+
+
+@router.get("/outcomes")
+def outcomes(conn: Db, request: Request) -> dict:
+    from burndiff.analysis.outcomes import report
+
+    result = report(conn)
+    result["connection"] = {
+        "sidecar": getattr(request.app.state, "kandev", "not_monitored"),
+        "producer": "unknown",
+        "direct": False,
+    }
+    return result
+
+
 @router.get("/meta")
-def meta(conn: Db) -> dict:
-    return query_meta(conn, load_pricing())
+def meta(conn: Db, request: Request) -> dict:
+    result = query_meta(conn, load_pricing())
+    if getattr(request.app.state, "local", False):
+        result["local"] = True
+    return result
 
 
 @router.get("/overview", response_model=dict)
@@ -310,15 +349,21 @@ def _cache_diff_payload(row: sqlite3.Row, catalog: PricingCatalog) -> dict:
 @router.get("/runs/{run_id}/trace")
 def run_trace(run_id: int, conn: Db) -> dict:
     run = _lookup_run(conn, run_id)
-    burn = analyze_run(conn, run)
+    catalog = load_pricing()
+    burn = analyze_run(conn, run, catalog)
     rows = _timeline_rows(conn, run)
     pairs = run_turn_pairs(rows)
     copies = {row["id"]: row for row in rows if row["id"] in pairs}
     waste_blocks: set[int] = set()
     findings, culprits, waste = _findings(burn, waste_blocks)
+    root, problems = trace_tree(conn, burn, pairs, copies, waste_blocks, catalog)
+    for group in findings.values():
+        for finding in group:
+            finding.pop("preview", None)
     return {
         **_run_summary(run),
-        "root": trace_tree(conn, burn, pairs, copies, waste_blocks),
+        "root": root,
+        "problems": problems,
         "findings": findings,
         "culprits": culprits,
         "waste_summary": waste,
@@ -327,7 +372,7 @@ def run_trace(run_id: int, conn: Db) -> dict:
 
 
 @router.get("/turns/{turn_id}/detail")
-def turn_detail(turn_id: int, conn: Db) -> dict:
+def turn_detail(turn_id: int, conn: Db, previews: bool = True) -> dict:
     row = _cache_diff_row(turn_id, conn)
     run = _lookup_run(conn, row["run_id"])
     pairs = run_turn_pairs(_timeline_rows(conn, run))
@@ -347,7 +392,7 @@ def turn_detail(turn_id: int, conn: Db) -> dict:
             context_id=row["legacy_context_id"]
             or (duplicate["legacy_context_id"] if duplicate is not None else None),
         ),
-        "blocks": payload_blocks(conn, row, duplicate_id),
+        "blocks": payload_blocks(conn, row, duplicate_id, previews=previews),
         "cache_diff": {
             "json_path": bounded(path) if path else None,
             "unified_diff": bounded(diff) if diff else None,

@@ -76,8 +76,8 @@ export function bustReasonLabel(reason: string | null, lang: Lang): string {
       ru: "изменился системный промпт",
     },
     prefix_changed: {
-      en: "system prompt changed",
-      ru: "изменился системный промпт",
+      en: "request prefix changed",
+      ru: "изменился префикс запроса",
     },
     compaction_or_history_edit: {
       en: "history edited or compacted",
@@ -104,7 +104,7 @@ export function bustReasonLabel(reason: string | null, lang: Lang): string {
       ru: "неподтверждённый сдвиг префикса",
     },
   };
-  return map[reason]?.[lang] ?? reason;
+  return map[reason]?.[lang] ?? (lang === "ru" ? "Причина неизвестна" : "Reason unknown");
 }
 
 export function detectorTagLabel(tag: string, lang: Lang): string {
@@ -500,7 +500,7 @@ export const COPY = {
 
 export const DASHBOARD = {
   en: {
-    overview: "Overview", runs: "Runs", compare: "Compare", filters: "Filters",
+    overview: "Overview", runs: "Runs", compare: "Compare", outcomes: "Deliveries", filters: "Filters",
     source: "Source", model: "Model", period: "Period", all: "All",
     hideNoise: "Hide background and single-turn runs", dark: "Dark", light: "Light", theme: "Theme",
     allTime: "All time", hour24: "Last 24 hours", day7: "Last 7 days", day30: "Last 30 days",
@@ -516,7 +516,7 @@ export const DASHBOARD = {
     searchRuns: "Search runs…", searchTrace: "Search trace…", empty: "No runs match these filters.",
     emptyTrace: "No trace entries match.", emptySeries: "No dated turns in this period.",
     clear: "Clear filters", loading: "Loading…", failed: "Could not load data.", retry: "Retry",
-    waterfall: "Trace Waterfall", flamegraph: "Flamegraph (Icicle)", findings: "Findings",
+    whatif: "What-if", xray: "Context X-Ray", waterfall: "Trace Waterfall", flamegraph: "Flamegraph (Icicle)", findings: "Findings",
     inspector: "Inspector", payload: "Payload & Output", diff: "Cache Diff", close: "Close inspector",
     expand: "Expand", collapse: "Collapse", expandAll: "Expand all", collapseAll: "Collapse all",
     navigate: "Navigate", closeShort: "Close", noPayload: "No payload recorded for this turn.",
@@ -530,7 +530,7 @@ export const DASHBOARD = {
     tool_schema: "Tool schema", request: "Request", response: "Response",
   },
   ru: {
-    overview: "Обзор", runs: "Прогоны", compare: "Сравнение", filters: "Фильтры",
+    overview: "Обзор", runs: "Прогоны", compare: "Сравнение", outcomes: "Поставки", filters: "Фильтры",
     source: "Источник", model: "Модель", period: "Период", all: "Все",
     hideNoise: "Скрыть фоновые и одноходовые прогоны", dark: "Тёмная", light: "Светлая", theme: "Тема",
     allTime: "Всё время", hour24: "Последние 24 часа", day7: "Последние 7 дней", day30: "Последние 30 дней",
@@ -546,7 +546,7 @@ export const DASHBOARD = {
     searchRuns: "Поиск прогонов…", searchTrace: "Поиск в трассе…", empty: "Нет прогонов по этим фильтрам.",
     emptyTrace: "Подходящих записей нет.", emptySeries: "За этот период нет ходов с датой.",
     clear: "Сбросить фильтры", loading: "Загрузка…", failed: "Не удалось загрузить данные.", retry: "Повторить",
-    waterfall: "Трассировка", flamegraph: "Флеймграф (Icicle)", findings: "Находки",
+    whatif: "Что если", xray: "Состав контекста", waterfall: "Трассировка", flamegraph: "Флеймграф (Icicle)", findings: "Находки",
     inspector: "Инспектор", payload: "Запрос и вывод", diff: "Различия кэша", close: "Закрыть инспектор",
     expand: "Развернуть", collapse: "Свернуть", expandAll: "Развернуть всё", collapseAll: "Свернуть всё",
     navigate: "Навигация", closeShort: "Закрыть", noPayload: "У этого хода нет сохранённого содержимого.",

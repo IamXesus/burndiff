@@ -1,0 +1,9 @@
+{
+  "name": "burndiff-local",
+  "version": "0.3.2",
+  "private": true,
+  "description": "Offline launcher for a local burndiff wheel",
+  "bin": { "burndiff-local": "launcher.cjs" },
+  "files": ["launcher.cjs"],
+  "engines": { "node": ">=18" }
+}

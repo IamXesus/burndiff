@@ -245,12 +245,15 @@ def _script_output(output: str) -> str:
     return output
 
 
-def _exit_status(output: object) -> bool | None:
+def execution_code(output: object) -> int | None:
     if isinstance(output, str):
         if output.startswith(("Chunk ID:", "Process exited with code ")):
             header = _OUTPUT_HEADER.split(output, maxsplit=1)[0]
             if match := _EXIT_LINE.search(header):
-                return bool(match[1].lstrip("-").strip("0"))
+                digits = match[1].lstrip("-").lstrip("0") or "0"
+                if len(digits) > 9:
+                    return None
+                return int(digits) * (-1 if match[1].startswith("-") else 1)
         try:
             output = json.loads(output)
         except (ValueError, RecursionError):
@@ -258,8 +261,13 @@ def _exit_status(output: object) -> bool | None:
     if isinstance(output, dict):
         code = output.get("exit_code")
         if type(code) is int:
-            return code != 0
+            return code
     return None
+
+
+def _exit_status(output: object) -> bool | None:
+    code = execution_code(output)
+    return None if code is None else code != 0
 
 
 def _string_output_error(output: str) -> bool:

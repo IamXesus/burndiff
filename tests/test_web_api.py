@@ -248,12 +248,139 @@ async def test_overview_prefix_and_cache_match_full_replay(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_problems_link_to_safe_evidence_and_respect_filters(tmp_path):
+    db = tmp_path / "evidence.db"
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("codex", "synthetic", "Fixture")["id"]
+        session = Session("local")
+        repo.write_turns(
+            run,
+            [
+                Turn(
+                    session,
+                    0,
+                    "openai_responses",
+                    model="first",
+                    usage=Usage(100, 1),
+                    blocks=[
+                        Block("msg", "private-transcript", "developer", token_count=12),
+                        Block(
+                            "file_read",
+                            "private-skill",
+                            "tool",
+                            "example/SKILL.md",
+                            token_count=9,
+                        ),
+                        Block(
+                            "tool_result",
+                            "Process exited with code 7\nOutput:\nprivate-stdout",
+                            "tool",
+                            tool_name="exec_command",
+                            is_error=True,
+                            token_count=5,
+                        ),
+                    ],
+                ),
+                Turn(
+                    session,
+                    1,
+                    "openai_responses",
+                    model="second",
+                    usage=Usage(110, 1),
+                    cache_bust_confirmed=True,
+                    cache_bust_reason="private-reason",
+                    cache_bust_wasted_tokens=50,
+                ),
+                Turn(
+                    session,
+                    2,
+                    "openai_responses",
+                    model="second",
+                    usage=Usage(20, 1),
+                    is_compaction=True,
+                    blocks=[
+                        Block(
+                            "tool_result",
+                            "private-output",
+                            "tool",
+                            tool_name="private-name",
+                            is_error=True,
+                        )
+                    ],
+                ),
+            ],
+        )
+        repo.complete_run(run, 0)
+    async with web_client(db) as client:
+        overview = (await client.get("/api/overview")).json()["problems"]
+        trace = (await client.get(f"/api/runs/{run}/trace")).json()
+        filtered = (await client.get("/api/overview?model=second")).json()["problems"]
+        metadata = (
+            await client.get(
+                f"/api/turns/{overview[0]['turn_id']}/detail?previews=false"
+            )
+        ).json()
+        assert len(metadata["blocks"]) == 3
+        assert "private-" not in json.dumps(metadata)
+    assert [item["kind"] for item in overview] == ["command", "tool", "cache"]
+    command, unknown, cache = overview
+    assert command["code"] == 7 and command["tool"] == "exec_command"
+    assert unknown["code"] is None and unknown["tool"] is None
+    assert cache["reason"] is None and cache["tokens"] == 50
+    assert filtered == [unknown, cache]
+    assert trace["problems"] == overview
+    assert "private-" not in json.dumps(overview)
+    turns = trace["root"]["children"][0]["children"][0]["children"]
+    instructions, skill, result = turns[0]["children"]
+    assert command["target"] == result["id"] and result["is_error"]
+    assert "preview" not in result and "preview" not in instructions
+    assert instructions["category"] == "instructions" and skill["category"] == "skills"
+    assert skill["direct_tokens"] == 9 and skill["last_seen_turn"] == 1
+    assert (
+        turns[2]["is_compaction"] and turns[2]["children"][0]["id"] == unknown["target"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_trace_proves_reads_only_within_live_context(tmp_path):
+    db = tmp_path / "scenario.db"
+    hidden = "x" * 220 + "[REDACTED]"
+    with closing(connect(db)) as conn:
+        repo = Repository(conn)
+        run = repo.upsert_run("codex", "what-if", "Synthetic")["id"]
+        texts = ["first", "first", "changed", "changed", hidden, hidden, "part", "part"]
+        turns = []
+        for index, text in enumerate(texts):
+            blocks = [Block("file_read", text, "tool", "example.txt", "read_file")]
+            if text == "part":
+                blocks.insert(0, Block("tool_call", "read", tool_name="read_file", token_count=3))
+            turns.append(Turn(
+                Session(), index, "openai_responses", model="unknown-fixture",
+                usage=Usage(100, 5, 40, 10), is_compaction=index == 3, blocks=blocks,
+            ))
+        repo.write_turns(run, turns)
+        repo.complete_run(run, 0)
+    async with web_client(db) as client:
+        trace = (await client.get(f"/api/runs/{run}/trace")).json()
+    turns = trace["root"]["children"][0]["children"][0]["children"]
+    ops = [turn["children"][-1] for turn in turns]
+    assert [op["repeat_of"] for op in ops] == [None, ops[0]["id"], *([None] * 6)]
+    assert all("content_hash" not in op for op in ops)
+    assert turns[0]["input_rates"] is None and turns[0]["cost_usd"] is None
+    assert turns[0]["cached_read_tokens"] == 40 and turns[0]["cache_write_tokens"] == 10
+
+
+@pytest.mark.asyncio
 async def test_demo_api_reports_only_confirmed_cache_busts(tmp_path):
     db = tmp_path / "demo.db"
     with closing(connect(db)) as conn:
         ids = seed_demo(Repository(conn))
 
     async with web_client(db) as client:
+        highlights = (await client.get("/api/overview")).json()["problems"]
+        assert [item["kind"] for item in highlights] == ["command", "cache", "estimate"]
+        assert highlights[0]["code"] == 1
         assert (await client.get("/")).status_code == 200
         runs = (await client.get("/api/runs")).json()
         assert {run["version"]: run["id"] for run in runs} == ids
@@ -1038,7 +1165,8 @@ async def test_dashboard_and_trace_count_confirmed_pairs_once_and_keep_legacy_co
             compare = (
                 await client.get("/api/compare", params={"a": codex, "b": proxy})
             ).json()
-            trace = (await client.get(f"/api/runs/{proxy}/trace")).json()["root"]
+            profile = (await client.get(f"/api/runs/{proxy}/trace")).json()
+            trace = profile["root"]
             for surface in (
                 entry,
                 overview["totals"],
@@ -1077,6 +1205,10 @@ async def test_dashboard_and_trace_count_confirmed_pairs_once_and_keep_legacy_co
         assert matched["duration_ms"] == 400
         assert matched["context_id"] == legacy["context_id"] == "ctx_1"
         assert matched["is_error"]
+        failure = overview["problems"][0]
+        assert failure == profile["problems"][0]
+        assert failure["kind"] == "tool" and failure["turn_id"] == matched["turn_id"]
+        assert failure["target"] == next(node["id"] for node in matched["children"] if node["is_error"])
         assert any(node["kind"] == "mcp" for node in matched["children"])
         assert any(node["kind"] == "file_read" for node in legacy["children"])
         assert any(

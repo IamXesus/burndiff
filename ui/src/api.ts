@@ -73,7 +73,7 @@ export interface ToolOutputExplosionFinding {
   stage: string;
   location: string;
   category?: string;
-  preview: string;
+  preview?: string;
   quadratic_tokens: number;
   saved_tokens: number;
   saved_cost_usd: number | null;
@@ -95,7 +95,7 @@ export interface FileRereadFinding {
   stage: string;
   stages: string[];
   turns: number;
-  preview: string;
+  preview?: string;
   category: string;
 }
 
@@ -108,7 +108,7 @@ export interface ThrashingLoopFinding {
   stage: string;
   stages: string[];
   turns: number;
-  preview: string;
+  preview?: string;
   category: string;
 }
 
@@ -121,7 +121,7 @@ export interface SchemaTaxFinding {
   stage: string;
   stages: string[];
   turns: number;
-  preview: string;
+  preview?: string;
   category: string;
 }
 
@@ -234,9 +234,42 @@ export interface Comparison extends ComparisonMetrics {
 export type Resource<T> =
   | { status: "loading" }
   | { status: "ready"; data: T }
-  | { status: "error"; message: string };
+  | { status: "error"; reason: "network" | "format" | number; retry: () => void };
 
-export function useResource<T>(path: string | null, revision = 0): Resource<T> {
+function validRead(url: string, value: unknown): boolean {
+  const path = url.split("?")[0];
+  const list = Array.isArray;
+  const record = (item: unknown): item is Record<string, unknown> =>
+    typeof item === "object" && item !== null && !list(item);
+  const node = (item: TraceNode): boolean => typeof item?.id === "string" && typeof item.label === "string" &&
+    list(item.children) && item.children.every(node);
+  const runs = (items: unknown) => list(items) && items.every(run => typeof run?.label === "string" && list(run.run_ids));
+  if (path === "/api/runs") return runs(value);
+  if (!record(value)) return false;
+  if (path === "/api/outcomes") return record(value.connection) && typeof value.connection.sidecar === "string" &&
+    typeof value.connection.producer === "string" && value.connection.direct === false && record(value.closed) && record(value.pending) && record(value.unknown) &&
+    record(value.unlinked) && list(value.trees) && value.trees.every(tree => list(tree?.issues) && record(tree.returns) &&
+      list(tree.tasks) && tree.tasks.every((task: unknown) => record(task) && list(task.gitlab) && list(task.attempts) &&
+        task.attempts.every(visit => list(visit?.invocations))));
+  if (value.problems !== undefined && (!list(value.problems) || !value.problems.every(item =>
+    Number.isInteger(item?.run_id) && Number.isInteger(item.turn_id) && Number.isInteger(item.session_id) &&
+    Number.isInteger(item.number) && typeof item.target === "string" && /^(turn:\d+|op:\d+:\d+)$/.test(item.target) &&
+    ["tool", "command", "provider", "cache", "estimate"].includes(item.kind) &&
+    (item.code == null || Number.isInteger(item.code)) && (item.tool == null || typeof item.tool === "string")))) return false;
+  if (path === "/api/meta") return typeof value.has_runs === "boolean" && list(value.sources) && list(value.models);
+  if (path === "/api/overview") return record(value.totals) && typeof value.totals.runs === "number" &&
+    list(value.timeseries) && value.timeseries.every(record) && runs(value.top_runs) && runs(value.problem_runs) && record(value.waste_summary);
+  if (path.endsWith("/trace")) return node(value.root as TraceNode) && record(value.findings) &&
+    record(value.flamegraph) && record(value.waste_summary);
+  if (path.endsWith("/detail")) return record(value.overview) && list(value.blocks) && value.blocks.every(record) &&
+    record(value.cache_diff) && (value.cache_diff.unified_diff == null || typeof value.cache_diff.unified_diff === "string");
+  if (path.endsWith("/timeline")) return list(value.turns);
+  if (path === "/api/compare") return record(value.a) && record(value.b) && record(value.delta) && record(value.flamegraphs) && list(value.top_drivers);
+  return typeof value.id === "number";
+}
+
+export function useResource<T>(path: string | null): Resource<T> {
+  const [revision, retry] = useState(0);
   const [result, setResult] = useState<{ path: string; revision: number; resource: Resource<T> }>();
 
   useEffect(() => {
@@ -247,22 +280,16 @@ export function useResource<T>(path: string | null, revision = 0): Resource<T> {
     };
 
     async function load(url: string) {
+      const fail = (reason: "network" | "format" | number) => update({ status: "error", reason,
+        retry: () => retry(value => value + 1) });
       try {
         const response = await fetch(url, { signal: controller.signal });
-        if (!response.ok) {
-          const body = await response.json().catch(() => null);
-          throw new Error(
-            typeof body?.detail === "string" ? body.detail : `HTTP ${response.status}`,
-          );
-        }
-        update({ status: "ready", data: (await response.json()) as T });
+        if (!response.ok) return fail(response.status);
+        const data = await response.json();
+        if (!validRead(url, data)) return fail("format");
+        update({ status: "ready", data });
       } catch (error) {
-        if (!controller.signal.aborted) {
-          update({
-            status: "error",
-            message: String(error instanceof Error ? error.message : error),
-          });
-        }
+        fail(error instanceof SyntaxError ? "format" : "network");
       }
     }
 
@@ -316,12 +343,27 @@ export interface RunSummary extends Run, UsageSummary {
 }
 
 export interface DashboardMeta {
+  local?: boolean;
   has_runs: boolean;
   sources: string[];
   models: string[];
 }
 
+export interface Problem {
+  kind: "tool" | "command" | "provider" | "cache" | "estimate";
+  run_id: number;
+  session_id: number;
+  turn_id: number;
+  number: number;
+  target: string;
+  code?: number | null;
+  tool?: string | null;
+  tokens?: number | null;
+  reason?: string | null;
+}
+
 export interface Overview {
+  problems?: Problem[];
   totals: UsageSummary & { runs: number };
   timeseries: (UsageSummary & { timestamp: string })[];
   top_runs: RunSummary[];
@@ -331,6 +373,16 @@ export interface Overview {
 }
 
 export interface TraceNode {
+  repeat_of?: string | null;
+  cached_read_tokens?: number;
+  cache_write_tokens?: number;
+  usage_source?: string;
+  input_rates?: [number, number] | null;
+  session_id?: number;
+  turn_index?: number;
+  input_tokens?: number;
+  category?: "instructions" | "skills" | "messages" | "results" | "tool_call" | "tool_schema" | "thinking" | "image" | "other";
+  last_seen_turn?: number;
   id: string;
   type: "task" | "stage" | "session" | "turn" | "op";
   label: string;
@@ -358,6 +410,7 @@ export interface TraceNode {
 }
 
 export interface Trace extends Run {
+  problems?: Problem[];
   sources: string[];
   root: TraceNode;
   flamegraph: FlameNode;
@@ -371,6 +424,6 @@ export interface TurnDetail {
     source: string;
     context_id: string | null;
   };
-  blocks: (TraceNode & { truncated: boolean })[];
+  blocks: TraceNode[];
   cache_diff: { json_path: string | null; unified_diff: string | null };
 }

@@ -1,0 +1,21 @@
+{
+  "tasks": [
+    {"task_id":"root","root_id":"root","revision":2,"verified_release_id":"deploy-42","attempts":[
+      {"id":"plan","session_id":"plan-1","kind":"plan","workflow_id":"ship","workflow_step_id":"plan","visit":1,"config_revision":"v1","backend_build":"build-1","started_at":"2026-01-01T10:00:00Z","ended_at":"2026-01-01T10:05:00Z"},
+      {"id":"qa","session_id":"qa-1","kind":"qa","workflow_id":"ship","workflow_step_id":"qa","visit":1,"config_revision":"v1","backend_build":"build-1","started_at":"2026-01-01T10:30:00Z","ended_at":"2026-01-01T10:40:00Z"},
+      {"id":"release","session_id":"release-1","kind":"release","workflow_id":"ship","workflow_step_id":"release","visit":1,"config_revision":"v1","backend_build":"build-1","started_at":"2026-01-01T10:40:00Z","ended_at":"2026-01-01T10:45:00Z"}
+    ]},
+    {"task_id":"first","revision":1,"root_id":"root","parent_id":"root","package":1,"attempts":[
+      {"id":"work","session_id":"worker","kind":"work","workflow_id":"ship","workflow_step_id":"work","visit":1,"config_revision":"v1","backend_build":"build-1","response_ids":["initial"],"started_at":"2026-01-01T10:05:00Z","ended_at":"2026-01-01T10:15:00Z"},
+      {"id":"review","session_id":"reviewer","kind":"review","workflow_id":"ship","workflow_step_id":"review","visit":1,"config_revision":"v1","backend_build":"build-1","started_at":"2026-01-01T10:15:00Z","ended_at":"2026-01-01T10:20:00Z"},
+      {"id":"fix","session_id":"worker","kind":"return","workflow_id":"ship","workflow_step_id":"work","visit":2,"config_revision":"v2","backend_build":"build-2","configured_model":"configured","configured_effort":"medium","response_ids":["fix"],"finding_ids":["F1","F2"],"return_reason":"finding","started_at":"2026-01-01T10:20:00Z","ended_at":"2026-01-01T10:30:00Z"}
+    ]},
+    {"task_id":"second","revision":1,"root_id":"root","parent_id":"root","package":2,"state":"done","attempts":[
+      {"id":"work","session_id":"second-1","kind":"work","workflow_id":"ship","workflow_step_id":"work","visit":1,"config_revision":"v1","backend_build":"build-1","started_at":"2026-01-01T10:05:00Z","ended_at":"2026-01-01T10:25:00Z"}
+    ]},
+    {"task_id":"abandoned","revision":1,"state":"failed","attempts":[{"id":"again","kind":"retry","session_id":"retry"}]},
+    {"task_id":"pending","revision":1,"state":"pending"},
+    {"task_id":"historical","revision":1,"state":"done"}
+  ],
+  "gitlab":[{"project_id":4,"iid":8,"state":"merged","revision":1,"task_ids":["first","second","historical"]}]
+}

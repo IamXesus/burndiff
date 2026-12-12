@@ -1,3 +1,4 @@
+import { ReadError } from "../components/ReadError";
 import { useEffect, useMemo, useState } from "react";
 import { type Filters, type RunSummary, filterQuery, useResource } from "../api";
 import { fmtDate, fmtInt, fmtPct, fmtTok, fmtUsd } from "../format";
@@ -9,13 +10,12 @@ export function RunsPage({ filters, lang, onClear }: { filters: Filters; lang: L
   const t = DASHBOARD[lang];
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
-  const [attempt, retry] = useState(0);
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: "last_turn_at", descending: true });
   useEffect(() => {
     const timer = window.setTimeout(() => setQuery(search), 160);
     return () => window.clearTimeout(timer);
   }, [search]);
-  const result = useResource<RunSummary[]>(`/api/runs?${filterQuery(filters, query)}`, attempt);
+  const result = useResource<RunSummary[]>(`/api/runs?${filterQuery(filters, query)}`);
   const data = result.status === "ready" ? result.data : null;
   const rows = useMemo(() => (data ? [...data] : []).sort((a, b) => {
     const left = a[sort.key], right = b[sort.key];
@@ -43,7 +43,7 @@ export function RunsPage({ filters, lang, onClear }: { filters: Filters; lang: L
           {data && <span role="status">{formatRunsCount(rows.length, lang)}</span>}
         </div>
         {result.status === "loading" && <p className="empty-note" role="status">{t.loading}</p>}
-        {result.status === "error" && <p className="empty-note" role="alert">{t.failed} <button type="button" onClick={() => retry(attempt + 1)}>{t.retry}</button></p>}
+        {result.status === "error" && <ReadError error={result} lang={lang} area={t.runs} />}
         {data && (rows.length === 0 ? <p className="empty-note">
           {t.empty} <button type="button" onClick={() => { setSearch(""); setQuery(""); onClear(); }}>{t.clear}</button>
         </p> : (

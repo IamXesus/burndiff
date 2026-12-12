@@ -1,3 +1,6 @@
+import { ReadError } from "../components/ReadError";
+import { ProblemText } from "./Problems";
+import type { Problem } from "../api";
 import { useState } from "react";
 import { type TraceNode, type TurnDetail, useResource } from "../api";
 import { fmtDate, fmtDuration, fmtInt, fmtUsd } from "../format";
@@ -6,12 +9,11 @@ import { TraceMarkers, traceLabel } from "./TraceWaterfall";
 
 type View = "overview" | "payload" | "diff";
 
-export function NodeInspector({ node, lang, onClose }: { node: TraceNode | null; lang: Lang; onClose: () => void }) {
+export function NodeInspector({ node, problem, lang, onClose }: { node: TraceNode | null; problem?: Problem; lang: Lang; onClose: () => void }) {
   const t = DASHBOARD[lang];
   const [view, setView] = useState<View>("overview");
-  const [attempt, retry] = useState(0);
   const tab = node?.turn_id == null ? "overview" : view;
-  const detail = useResource<TurnDetail>(node?.turn_id == null ? null : `/api/turns/${node.turn_id}/detail`, attempt);
+  const detail = useResource<TurnDetail>(node?.turn_id == null ? null : `/api/turns/${node.turn_id}/detail?previews=false`);
   const data = detail.status === "ready" ? detail.data : null;
   const usage = data?.overview;
   if (!node) return <aside className="inspector inspector-empty" aria-label={t.inspector}><p>{t.chooseTurn}</p></aside>;
@@ -45,23 +47,19 @@ export function NodeInspector({ node, lang, onClose }: { node: TraceNode | null;
         <h3>{traceLabel(node, lang)}</h3>
         <TraceMarkers node={node} lang={lang} />
         {tab === "overview" && <>
+          {problem && <p><ProblemText item={problem} lang={lang} /></p>}
           <dl className="trace-values">{values.filter(([, value]) => value != null).map(([label, value]) => (
             <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
           ))}</dl>
-          {node.preview && <pre className="payload-preview">{node.preview}</pre>}
         </>}
         {node.turn_id != null && detail.status === "loading" && <p role="status">{t.loading}</p>}
         {node.turn_id != null && detail.status === "error" && (
-          <p role="alert">{t.failed} <button type="button" onClick={() => retry(attempt + 1)}>{t.retry}</button></p>
+          <ReadError error={detail} lang={lang} area={`${t.turn} #${node.turn_id}`} />
         )}
         {tab === "payload" && data && (data.blocks.length === 0 ? <p>{t.noPayload}</p> : (
           <div className="payload-list">
             {data.blocks.map((block, index) => (
-              <details key={block.id} open={index === 0 || undefined}>
-                <summary>{operationLabel(block.kind ?? "op", lang)} <span>{block.label !== block.kind ? block.label : ""}</span></summary>
-                {block.truncated && <p>{t.truncated}</p>}
-                <pre className="payload-preview">{block.preview || t.noRecorded}</pre>
-              </details>
+              <p key={block.id}>{index + 1}. {operationLabel(block.kind ?? "op", lang)} · {fmtInt(block.direct_tokens, lang)} {t.tokens}</p>
             ))}
           </div>
         ))}

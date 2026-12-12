@@ -11,6 +11,7 @@ import zstandard
 from burndiff.analysis.cache_diff import PreviousCall, analyze_cache
 from burndiff.analysis.pricing import PricingCatalog, cost_usd, load_pricing
 
+from . import packing
 from .classify import digest
 from .models import Session, Turn, Usage
 from .scrub import content_text, scrub, scrub_text
@@ -42,8 +43,10 @@ def is_expanded_call(row: sqlite3.Row) -> bool:
 
 
 class Repository:
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn: sqlite3.Connection, *, mode: str = "full", refs=None):
         self.conn = conn
+        self.mode = mode
+        self.refs = refs or {}
         self.compressor = zstandard.ZstdCompressor()
         self.decompressor = zstandard.ZstdDecompressor()
 
@@ -116,14 +119,33 @@ class Repository:
         text = content_text(scrub(content))
         data = text.encode("utf-8")
         digest = hashlib.sha256(data).hexdigest()
-        compressed = self.compressor.compress(data)
+        standalone = not self.conn.in_transaction
         with self._transaction():
-            return self._blob(digest, compressed, len(data))
+            if packing.enabled(self.conn) and (
+                len(data) > 1024 or packing.IMAGE.search(data)
+            ):
+                if not self.conn.in_transaction:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                compressed = packing.pack(self.conn, data, self.compressor)
+            else:
+                compressed = self.compressor.compress(data)
+            key = self._blob(digest, compressed, len(data))
+            if standalone:
+                self.conn.execute("""CREATE TABLE IF NOT EXISTS pending_requests(
+                    blob INTEGER PRIMARY KEY REFERENCES blobs(id) ON DELETE CASCADE,
+                    expires INTEGER)""")
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO pending_requests VALUES(?,unixepoch()+3600)",
+                    (key,),
+                )
+            return key
 
     def read_blob(self, blob_id: int) -> bytes:
-        payload = self.conn.execute(
-            "SELECT zstd_payload FROM blobs WHERE id = ?", (blob_id,)
-        ).fetchone()[0]
+        payload, expected = self.conn.execute(
+            "SELECT zstd_payload,sha256 FROM blobs WHERE id = ?", (blob_id,)
+        ).fetchone()
+        if payload.startswith(packing.MAGIC):
+            return packing.unpack(self.conn, payload, expected)
         return self.decompressor.decompress(payload)
 
     def write_turns(self, run_id: int, turns: Sequence[Turn]) -> None:
@@ -131,7 +153,9 @@ class Repository:
         rows = [(turn, self._prepare_blocks(turn)) for turn in turns]
         self._write_prepared_turns(run_id, rows)
 
-    def _write_prepared_turns(self, run_id: int, rows: Sequence[tuple[Turn, list[tuple]]]) -> None:
+    def _write_prepared_turns(
+        self, run_id: int, rows: Sequence[tuple[Turn, list[tuple]]]
+    ) -> None:
         with self._transaction():
             session_ids = {}
             for turn, blocks in rows:
@@ -142,14 +166,37 @@ class Repository:
                 session_id = session_ids[turn.session]
                 if (turn_id := self._insert_turn(session_id, turn)) is not None:
                     self._write_blocks(turn_id, turn.turn_index, blocks)
+                    if (
+                        turn.req_blob_id
+                        and self.conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE name='pending_requests'"
+                        ).fetchone()
+                    ):
+                        self.conn.execute(
+                            "DELETE FROM pending_requests WHERE blob=?",
+                            (turn.req_blob_id,),
+                        )
 
     def _prepare_blocks(self, turn: Turn) -> list[tuple]:
         rows = []
         for index, block in enumerate(turn.blocks):
             text = content_text(scrub(block.content))
             estimated = block.token_count is None
-            tokens = (count_tokens(text) if text else 0) if estimated else block.token_count
+            tokens = (
+                (count_tokens(text) if text else 0) if estimated else block.token_count
+            )
             data = text.encode("utf-8")
+            content_hash = hashlib.sha256(data).hexdigest()
+            payload = None
+            if self.mode == "full" and content_hash not in self.refs:
+                if (
+                    block.kind == "request"
+                    and len(data) > 1024
+                    or packing.IMAGE.search(data)
+                ) and packing.enabled(self.conn):
+                    payload = packing.RawPart(data)
+                else:
+                    payload = self.compressor.compress(data)
             args_hash = None
             if block.args is not None:
                 args = content_text(scrub(block.args)).encode("utf-8")
@@ -159,13 +206,13 @@ class Repository:
                     index,
                     scrub_text(block.kind),
                     _text(block.role),
-                    hashlib.sha256(data).hexdigest(),
-                    _text(block.target_path),
+                    content_hash,
+                    _text(block.target_path) if self.mode != "light" else None,
                     _text(block.tool_name),
                     args_hash,
                     block.is_error,
-                    text[:200],
-                    self.compressor.compress(data),
+                    text[:200] if self.mode != "light" else "",
+                    payload,
                     len(data),
                     tokens,
                     estimated,
@@ -174,6 +221,15 @@ class Repository:
         return rows
 
     def _write_blocks(self, turn_id: int, turn_index: int, rows: list[tuple]) -> None:
+        def persist(digest, payload, size):
+            if payload is None:
+                return None
+            if isinstance(payload, packing.RawPart):
+                payload = packing.pack(
+                    self.conn, payload.data, self.compressor, whole=True
+                )
+            return self._blob(digest, payload, size)
+
         self.conn.executemany(
             """
             INSERT INTO blocks (
@@ -196,7 +252,7 @@ class Repository:
                     args_hash,
                     error,
                     preview,
-                    self._blob(digest, payload, size),
+                    persist(digest, payload, size),
                     count,
                     estimated,
                 )
@@ -333,6 +389,10 @@ class Repository:
             )
             self.conn.execute("DELETE FROM blocks WHERE turn_id = ?", (turn_id,))
         self._write_blocks(turn_id, turn.turn_index, blocks)
+        if self.refs:
+            from .local_refs import attach
+            for key,hash_value in self.conn.execute('SELECT id,content_hash FROM blocks WHERE turn_id=?',(turn_id,)):
+                if hash_value in self.refs: attach(self.conn,key,self.refs[hash_value])
         return True
 
     def _insert_turn(

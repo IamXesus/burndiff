@@ -10,3 +10,4 @@ src/burndiff/web/static/
 *.db-wal
 
 /ui/node_modules/
+/plugins/burndiff/node_modules/

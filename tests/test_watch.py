@@ -1,5 +1,7 @@
 import json
+import time
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -13,6 +15,7 @@ from burndiff.importers.base import Format, JsonlRecords
 from burndiff.ir.db import connect
 from burndiff.ir.repo import Repository
 from burndiff.web.app import create_app
+from burndiff.web.local import local_app
 
 
 def _record(kind, **fields):
@@ -192,6 +195,79 @@ def test_watch_cli_discovers_default_session_roots(
     assert (tmp_path / ".burndiff" / "watch-state.json").is_file()
     with closing(connect(db, read_only=True)) as conn:
         assert conn.execute("SELECT count(*) FROM turns").fetchone()[0] == turns
+
+
+def test_doctor_is_private_scoped_and_leaves_no_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    logs = tmp_path / ".gemini/antigravity-cli/brain/test/.system_generated/logs"
+    logs.mkdir(parents=True)
+    end = datetime.now(UTC)
+
+    class FrozenClock:
+        @staticmethod
+        def now(tz):
+            return end.astimezone(tz)
+
+    monkeypatch.setattr("burndiff.doctor.datetime", FrozenClock)
+    cutoff = end - timedelta(days=7)
+    (logs / "transcript.jsonl").write_bytes(
+        _planner(timestamp=(cutoff - timedelta(microseconds=1)).isoformat())
+        + _planner(timestamp=cutoff.isoformat(), text="SECRET")
+        + _record("PLANNER_RESPONSE", timestamp=end.isoformat(), model="unknown",
+                  input_tokens=200, output_tokens=5, text="SECRET")
+        + _planner(timestamp=(end + timedelta(microseconds=1)).isoformat())
+        + _planner(text="SECRET")
+    )
+    runner = CliRunner()
+    result = runner.invoke(app, ["doctor", "--source", "antigravity"])
+    assert result.exit_code == 0, result.output
+    assert "2 turns · 4215 tokens" in result.output
+    assert "Pricing: 1/2" in result.output and "SECRET" not in result.output
+    assert "missing costs are not zero" in result.output
+    assert "Skipped 1" in result.output
+    assert "No dated turns" in runner.invoke(app, ["doctor", "--source", "codex"]).output
+    assert not (tmp_path / ".burndiff").exists()
+
+
+def test_local_consent_and_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    logs = tmp_path / ".gemini/antigravity-cli/brain/test/.system_generated/logs"
+    logs.mkdir(parents=True)
+    file = logs / "transcript.jsonl"
+    now = datetime.now(UTC)
+    file.write_bytes(_planner(timestamp=(now - timedelta(days=8)).isoformat())
+                     + _planner(timestamp=now.isoformat()))
+    root = tmp_path / "local"
+    url = "/local/consent"
+    body = {"sources": ["antigravity"], "days": 7}
+    origin = {"Origin": "http://testserver"}
+    opened = []
+    original = Path.open
+
+    def track(path, *args, **kwargs):
+        if path == file:
+            opened.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track)
+    with TestClient(local_app(root, "testserver")) as client:
+        assert client.get("/local/sources").json()["antigravity"] == 1
+        assert client.post(url, json=body).status_code == 403
+        assert client.post(url, json=body, headers={"Origin": "https://bad.test"}).status_code == 403
+        assert client.get("/", headers={"Host": "bad.test"}).status_code == 403
+        assert client.post(url, json={**body, "sources": []}, headers=origin).status_code == 422
+    assert not opened and not (root / "consent.json").exists()
+    for first in (True, False):
+        with TestClient(local_app(root, "testserver")) as client:
+            if first:
+                assert client.post(url, json=body, headers=origin).status_code == 200
+            assert client.post(url, json=body, headers=origin).status_code == 409
+            deadline = time.monotonic() + 5
+            while client.get("/local/status").json()["phase"] != "ready":
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+        with closing(connect(root / "history.db", read_only=True)) as conn:
+            assert [row[0] for row in conn.execute("SELECT timestamp FROM turns")] == [now.isoformat()]
 
 
 def test_follow_codex_waits_for_provider_record_after_legacy_mirror(tmp_path):

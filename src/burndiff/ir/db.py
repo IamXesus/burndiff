@@ -4,6 +4,12 @@ import sqlite3
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS outcome_snapshots (
+    identity TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY,
     source TEXT NOT NULL,
@@ -84,7 +90,7 @@ CREATE INDEX IF NOT EXISTS ix_blocks_blob ON blocks(blob_id);
 CREATE INDEX IF NOT EXISTS ix_blocks_content ON blocks(content_hash);
 """
 
-_READ_MODEL_VERSION = 1
+_READ_MODEL_VERSION = 2
 _READ_MODEL_SCHEMA = """
 CREATE INDEX IF NOT EXISTS ix_turns_timestamp ON turns(timestamp);
 
@@ -142,7 +148,8 @@ _RUN_ID = {
 def _install_read_model(conn: sqlite3.Connection) -> None:
     conn.execute("BEGIN IMMEDIATE")
     try:
-        if conn.execute("PRAGMA user_version").fetchone()[0] < _READ_MODEL_VERSION:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
             conn.execute(
                 "ALTER TABLE blocks ADD COLUMN token_count_estimated INTEGER NOT NULL DEFAULT 0"
             )
@@ -174,6 +181,7 @@ def _install_read_model(conn: sqlite3.Connection) -> None:
                             ON CONFLICT (run_id) DO UPDATE SET dirty_seq = excluded.dirty_seq;
                         END
                     """)
+        if version < _READ_MODEL_VERSION:
             conn.execute("INSERT OR IGNORE INTO dirty_runs SELECT id, 0 FROM runs")
             conn.execute(f"PRAGMA user_version = {_READ_MODEL_VERSION}")
     except BaseException:
@@ -183,7 +191,7 @@ def _install_read_model(conn: sqlite3.Connection) -> None:
 
 
 def connect(
-    path: str | Path, *, read_only: bool = False, must_exist: bool = False
+    path: str | Path, *, read_only: bool = False, must_exist: bool = False, initialize: bool = True
 ) -> sqlite3.Connection:
     if read_only or must_exist:
         # A request owns the connection, but FastAPI may open and close it on
@@ -200,7 +208,7 @@ def connect(
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
-        if not read_only:
+        if not read_only and initialize:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(SCHEMA)

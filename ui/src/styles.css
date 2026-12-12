@@ -1541,6 +1541,24 @@ details.table-toggle[open] summary {
 .screen { max-width: 1536px; margin-inline: auto; padding: 30px clamp(18px, 2.2vw, 36px) 36px; }
 .screen-heading { margin-block-end: 23px; }
 .screen-heading p { margin-block-start: 6px; color: var(--text-muted); }
+.outcomes { overflow-wrap: anywhere; }
+.outcomes .panel { padding: 16px; margin-block: 12px; }
+.outcomes p { margin-block: 8px; line-height: 1.5; }
+.outcomes summary { cursor: pointer; padding-block: 10px; font-weight: 600; }
+.outcomes section { margin-block-start: 16px; }
+.outcomes .child-task { padding-inline-start: 14px; border-inline-start: 2px solid var(--border); }
+.outcomes a { color: var(--accent); text-decoration: underline; }
+.lab-filters, .lab-groups { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr)); }
+.lab-filters label { display: grid; gap: 4px; min-width: 0; }
+.lab-filters select { width: 100%; min-width: 0; }
+.lab-match { display: flex; align-items: center; gap: 8px; min-height: 44px; margin-block-start: 8px; cursor: pointer; }
+.lab-warning { color: var(--amber); }
+.lab-groups { grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: 20px; }
+.lab-groups section { border-top: 1px solid var(--border); padding-top: 12px; font-variant-numeric: tabular-nums; }
+.lab-metrics { display: grid; grid-template-columns: 1.4fr 1fr 1fr .6fr; gap: 8px; font-size: 13px; text-align: right; }
+.lab-metrics div { display: contents; }
+.lab-metrics span:first-child { text-align: left; }
+.lab-metrics > span { color: var(--text-secondary); font-weight: 600; }
 .panel, .dashboard .card {
   background: var(--surface-1);
   border: 1px solid var(--border);
@@ -1658,6 +1676,11 @@ details.table-toggle[open] summary {
 }
 .trace-heading a { color: var(--accent); text-decoration: none; font-size: 13px; }
 .trace-heading a:hover { text-decoration: underline; }
+.live-diagnostics { margin-top: 6px; font-size: 13px; line-height: 1.5; color: var(--text-secondary); }
+.live-diagnostics button { min-height: 36px; padding: 0; background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; }
+.live-diagnostics button:hover { text-decoration: underline; }
+.live-diagnostics p { margin: 4px 0; color: var(--text-primary); }
+.live-diagnostics strong { color: var(--amber); }
 .trace-heading h1 { margin-block: 4px 7px; font-size: clamp(20px, 2.3vw, 27px); }
 .trace-summary { display: flex; flex-wrap: wrap; gap: 5px 13px; color: var(--text-secondary); font-size: 12px; }
 .trace-body { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr) clamp(248px, 24vw, 330px); min-height: 0; }
@@ -1674,6 +1697,35 @@ details.table-toggle[open] summary {
 .trace-filters :is(input, select) { font-size: 12px; }
 .trace-filters input { width: min(150px, 100%); }
 .trace-scroll { overflow: auto; }
+.xray { padding: 16px; font-size: 14px; line-height: 1.5; }
+.xray select { max-width: 100%; }
+.scenario-controls, .scenario-controls label, .scenario-source { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.scenario-controls { gap: 12px 20px; }
+.scenario-controls input[type="number"] { width: 8em; padding: 6px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-1); color: inherit; font-size: 16px; }
+.scenario-controls input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+.what-if table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.what-if :is(th, td) { text-align: end; padding: 8px 4px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.what-if th:first-child { text-align: start; }
+.verification { overflow-wrap: anywhere; }
+.verification select { padding: 6px; background: var(--surface-1); color: inherit; border: 1px solid var(--border); font-size: 16px; }
+.verification table { table-layout: fixed; }
+.verification a { color: var(--accent); }
+.scenario-source .quiet-button { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.xray h2 { margin: 18px 0 8px; font-size: 16px; }
+.xray p { margin-block: 10px; color: var(--text-secondary); }
+.screen > .problems { margin-block-end: 12px; }
+.xray details { border-block-start: 1px solid var(--border); }
+.xray summary { cursor: pointer; padding-block: 9px; }
+.xray .attributed summary { color: var(--accent); font-weight: 600; }
+.xray details button { display: block; text-align: start; white-space: normal; }
+.problems, .read-error { padding: 12px 16px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.problems h2 { font-size: 15px; margin: 0; }
+.trace-scroll .problems { border-radius: 0; border-width: 0 0 1px; }
+.problem { padding-block: 6px; }
+.problem + .problem { border-block-start: 1px solid var(--border); }
+.problem :is(a, button), .problems summary, .read-error button { color: var(--accent); cursor: pointer; }
+.problem button.quiet-button { text-align: start; white-space: normal; padding-inline: 0; }
+.read-error { background: var(--surface-1); border-inline-start: 3px solid var(--red); }
 .trace-rows { margin: 0; padding: 0; list-style: none; }
 .waterfall-axis, .trace-row { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(92px, 1fr); }
 .waterfall-axis {

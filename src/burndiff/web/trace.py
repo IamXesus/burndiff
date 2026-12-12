@@ -1,37 +1,53 @@
 """Build the trace and expose bounded, redacted previews of recorded operations."""
 
 import json
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import asdict
 from hashlib import sha256
 
 from burndiff.analysis.compare import Metrics
+from burndiff.analysis.operations import merge_blocks, stored_blocks
 from burndiff.analysis.overview import timestamp
+from burndiff.analysis.pricing import PricingCatalog, price_for
+from burndiff.analysis.problems import problem_order, turn_problems
 from burndiff.analysis.prompt import prompt_blocks
-from burndiff.analysis.quadratic import RunBurn
+from burndiff.analysis.quadratic import BlockBurn, RunBurn
 from burndiff.importers.base import obj, split_images
-from burndiff.ir.repo import Repository, is_expanded_call
-from burndiff.ir.scrub import content_text, scrub, scrub_text
+from burndiff.ir.local_refs import resolve
+from burndiff.ir.repo import Repository
+from burndiff.ir.scrub import REDACTED, content_text, scrub, scrub_text
 
 PREVIEW_BYTES = 16 * 1024
 
 
+def context_category(block: BlockBurn) -> str:
+    filename = (block.target_path or "").replace("\\", "/").split("/")[-1].upper()
+    if block.kind in {"file_read", "tool_result"}:
+        if filename == "SKILL.MD":
+            return "skills"
+        if filename in {"AGENTS.MD", "CLAUDE.MD"}:
+            return "instructions"
+        return "results"
+    if block.kind == "msg":
+        header = block.preview.lstrip().lower()
+        if header.startswith(("<skill>", "<skills_instructions>", "# skill.md\n")):
+            return "skills"
+        if block.role in {"developer", "system"} or header.startswith(
+            (
+                "# agents.md instructions",
+                "<instructions>",
+                "# agents.md\n",
+            )
+        ):
+            return "instructions"
+        return "messages"
+    if block.kind in {"tool_call", "tool_schema", "thinking", "image"}:
+        return block.kind
+    return "other"
+
+
 def bounded(text: str) -> str:
     return scrub_text(text).encode()[:PREVIEW_BYTES].decode(errors="ignore")
-
-
-def _block_key(block: dict) -> tuple:
-    return tuple(
-        block[key]
-        for key in (
-            "kind",
-            "role",
-            "tool_name",
-            "target_path",
-            "content_hash",
-            "args_hash",
-        )
-    )
 
 
 def _operation(block: dict, turn_id: int, index: int, *, waste: bool = False) -> dict:
@@ -56,52 +72,11 @@ def _operation(block: dict, turn_id: int, index: int, *, waste: bool = False) ->
         "label": block["target_path"] or tool or block["role"] or kind,
         "turn_id": turn_id,
         "direct_tokens": block["direct_tokens"],
-        "preview": bounded(block["preview"]),
         "from_exec": block["from_exec"],
         "is_error": bool(block["is_error"]),
         "waste": waste,
         "children": [],
     }
-
-
-def stored_blocks(conn, turn_ids: list[int]) -> dict[int, list[dict]]:
-    if not turn_ids:
-        return {}
-    placeholders = ", ".join("?" for _ in turn_ids)
-    rows = conn.execute(
-        f"""
-        SELECT *, preview_200c AS preview, token_count AS direct_tokens
-        FROM blocks WHERE turn_id IN ({placeholders}) ORDER BY turn_id, block_index
-        """,
-        turn_ids,
-    )
-    fields = (
-        "id", "turn_id", "kind", "role", "content_hash", "args_hash", "target_path",
-        "tool_name", "is_error", "preview", "blob_id", "token_count", "direct_tokens",
-    )
-    by_id = defaultdict(list)
-    for row in rows:
-        by_id[row["turn_id"]].append(
-            {**{field: row[field] for field in fields}, "from_exec": is_expanded_call(row)}
-        )
-    return by_id
-
-
-def _merge_blocks(blocks: list[dict], copies: list[dict]) -> list[dict]:
-    result = list(blocks)
-    existing = defaultdict(list)
-    for block in blocks:
-        existing[_block_key(block)].append(block)
-    seen = Counter()
-    for block in copies:
-        key = _block_key(block)
-        index = seen[key]
-        seen[key] += 1
-        if index < len(existing[key]):
-            existing[key][index]["is_error"] |= block["is_error"]
-        else:
-            result.append(block)
-    return result
 
 
 def _parsed_blocks(provider: str, request: dict) -> list[dict]:
@@ -186,9 +161,35 @@ def _span(node: dict, turns: list[dict]) -> None:
     )
 
 
+def _read_origin(block: dict, operation: dict, reads: dict, repo: Repository) -> str | None:
+    path = block["target_path"]
+    if not path or REDACTED in path or block["replayed_event"]:
+        return None
+    if (
+        block["is_error"]
+        or block["read_unverified"]
+        or not block["content_hash"]
+        or not block["preview"]
+        or not block["direct_tokens"]
+    ):
+        reads.pop(path, None)
+        return None
+    identity = (block["content_hash"], block["tool_name"], block["args_hash"])
+    previous = reads.get(path)
+    if previous and previous[0] == identity and previous[1] >= block["last_seen_turn"]:
+        blob_id = block["read_blob_id"]
+        if blob_id and REDACTED.encode() in repo.read_blob(blob_id):
+            return None
+        return previous[2]
+    reads[path] = (identity, block["last_seen_turn"], operation["id"])
+    return None
+
+
 def trace_tree(
-    conn, burn: RunBurn, pairs: dict[int, int], copies: dict, waste_blocks: set[int]
-) -> dict:
+    conn, burn: RunBurn, pairs: dict[int, int], copies: dict, waste_blocks: set[int],
+    catalog: PricingCatalog,
+) -> tuple[dict, list[dict]]:
+    problems = []
     repo = Repository(conn)
     proxy_ids = [
         turn["id"]
@@ -211,23 +212,43 @@ def trace_tree(
         per_turn = defaultdict(list)
         for block in session.blocks:
             per_turn[block.first_seen_turn].append(
-                dict(asdict(block), waste=id(block) in waste_blocks)
+                dict(
+                    asdict(block),
+                    waste=id(block) in waste_blocks,
+                    category=context_category(block),
+                )
             )
         previous = None
+        reads = {}
         sessions = {}
         for turn in session.turns:
             turn_id, index, stage = turn["id"], turn["turn_index"], turn["stage"]
             duplicate = copies.get(alias.get(turn_id))
-            blocks = _merge_blocks(
+            compacted = bool(
+                turn["is_compaction"]
+                or (duplicate is not None and duplicate["is_compaction"])
+            )
+            if compacted:
+                reads.clear()
+            blocks = merge_blocks(
                 per_turn[index], capture_blocks.get(alias.get(turn_id), [])
             )
-            blocks = _merge_blocks(
+            blocks = merge_blocks(
                 blocks, _response_blocks(repo, capture_blocks.get(turn_id, []))
             )
+            problems.extend(turn_problems(burn.run.id, turn, blocks))
             ops = [
                 _operation(block, turn_id, i, waste=block.get("waste", False))
                 for i, block in enumerate(blocks)
             ]
+            for operation, block in zip(ops, blocks, strict=True):
+                if "category" in block:
+                    if block["kind"] == "file_read":
+                        operation["repeat_of"] = _read_origin(block, operation, reads, repo)
+                    operation.update(
+                        category=block["category"],
+                        last_seen_turn=block["last_seen_turn"],
+                    )
             date = timestamp(turn["timestamp"])
             duration = turn["latency_ms"]
             start = date
@@ -241,11 +262,18 @@ def trace_tree(
             )
             if date:
                 previous = date
+            price = price_for(turn["model"], turn["input_tokens"], catalog)
             node = {
                 "id": f"turn:{turn_id}",
                 "type": "turn",
                 "turn_id": turn_id,
                 "turn_index": index,
+                "session_id": session.id,
+                "input_tokens": turn["input_tokens"],
+                "cached_read_tokens": turn["cached_read_tokens"],
+                "cache_write_tokens": turn["cache_write_tokens"],
+                "usage_source": turn["usage_source"],
+                "input_rates": [price.input, price.cached_read] if price else None,
                 "label": str(index + 1),
                 "stage": stage,
                 "source": turn["source"],
@@ -263,10 +291,7 @@ def trace_tree(
                     (turn["status_code"] or 0) >= 400
                     or any(op["is_error"] for op in ops)
                 ),
-                "is_compaction": bool(
-                    turn["is_compaction"]
-                    or (duplicate is not None and duplicate["is_compaction"])
-                ),
+                "is_compaction": compacted,
                 "usage": turn,
                 "children": ops,
             }
@@ -302,10 +327,12 @@ def trace_tree(
     _span(root, all_turns)
     for turn in all_turns:
         del turn["usage"]
-    return root
+    return root, sorted(problems, key=problem_order)
 
 
-def payload_blocks(conn, row, duplicate_id: int | None) -> list[dict]:
+def payload_blocks(
+    conn, row, duplicate_id: int | None, *, previews: bool = True
+) -> list[dict]:
     repo = Repository(conn)
     ids = [row["id"]] + ([duplicate_id] if duplicate_id is not None else [])
     stored = stored_blocks(conn, ids)
@@ -313,20 +340,22 @@ def payload_blocks(conn, row, duplicate_id: int | None) -> list[dict]:
     if row["req_blob_id"] is not None:
         request = json.loads(repo.read_blob(row["req_blob_id"]))
         parsed = _parsed_blocks(row["provider"], request)
-        blocks = _merge_blocks(
+        blocks = merge_blocks(
             parsed, [block for block in blocks if block["kind"] != "request"]
         )
     if row["provider"] == "openai_responses":
-        blocks = _merge_blocks(
-            blocks, _response_blocks(repo, stored.get(row["id"], []))
-        )
-    blocks = _merge_blocks(blocks, stored.get(duplicate_id, []))
+        blocks = merge_blocks(blocks, _response_blocks(repo, stored.get(row["id"], [])))
+    blocks = merge_blocks(blocks, stored.get(duplicate_id, []))
     result = []
     for index, block in enumerate(blocks):
+        operation = _operation(block, row["id"], index)
+        result.append(operation)
+        if not previews:
+            continue
         body = (
             repo.read_blob(block["blob_id"]).decode()
             if block["blob_id"]
-            else block["preview"]
+            else (resolve(conn, block) if block.get("id") else None) or block["preview"]
         )
         try:
             content = json.loads(body)
@@ -334,7 +363,6 @@ def payload_blocks(conn, row, duplicate_id: int | None) -> list[dict]:
             content = body
         content, _ = split_images(scrub(content), block["role"])
         safe = content_text(content)
-        operation = _operation(dict(block, preview=safe), row["id"], index)
+        operation["preview"] = bounded(safe)
         operation["truncated"] = len(scrub_text(safe).encode()) > PREVIEW_BYTES
-        result.append(operation)
     return result

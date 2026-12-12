@@ -1,4 +1,9 @@
-import { type KeyboardEvent, useMemo, useRef, useState } from "react";
+import { ReadError } from "../components/ReadError";
+import { LiveDiagnostics } from "../components/LiveDiagnostics";
+import { type KeyboardEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Problems } from "../components/Problems";
+import { ContextXRay } from "../components/ContextXRay";
+import { WhatIf } from "../components/WhatIf";
 import { type Trace, type TraceNode, useResource } from "../api";
 import { FindingsList } from "../components/FindingsList";
 import { Flamegraph, Icicle } from "../components/Flamegraph";
@@ -9,39 +14,58 @@ import { VizTooltip, useTooltip } from "../components/Tooltip";
 import { extractFlameStages, fmtInt, fmtTok, fmtUsd } from "../format";
 import { COPY, DASHBOARD, type Lang, formatTurnsWord, operationLabel } from "../i18n";
 
-type View = "waterfall" | "flamegraph" | "findings";
+type View = "waterfall" | "flamegraph" | "findings" | "xray" | "whatif";
 type Mark = "cache_bust" | "waste" | "is_error" | "is_compaction";
 
 function flatten(node: TraceNode): TraceNode[] {
   return [node, ...node.children.flatMap(flatten)];
 }
 
-export function RunDetailPage({ runId, lang }: { runId: number; lang: Lang }) {
+export function RunDetailPage({ runId, lang, target, local }: { runId: number; lang: Lang; target?: string; local?: boolean }) {
   const t = DASHBOARD[lang];
-  const [attempt, retry] = useState(0);
-  const response = useResource<Trace>(`/api/runs/${runId}/trace`, attempt);
+  const response = useResource<Trace>(`/api/runs/${runId}/trace`);
   if (response.status !== "ready") return (
     <div className="screen">
       <a href="#runs">‹ {t.runs}</a>
       {response.status === "loading" ? <p role="status">{t.loading}</p> :
-        <p role="alert">{t.failed} <button type="button" onClick={() => retry(attempt + 1)}>{t.retry}</button></p>}
+        <ReadError error={response} lang={lang} area={t.waterfall} />}
     </div>
   );
-  return <RunTrace trace={response.data} lang={lang} />;
+  return <RunTrace key={target} trace={response.data} lang={lang} target={target} local={local} />;
 }
 
-function RunTrace({ trace, lang }: { trace: Trace; lang: Lang }) {
+function RunTrace({ trace, lang, target, local }: { trace: Trace; lang: Lang; target?: string; local?: boolean }) {
   const t = DASHBOARD[lang];
   const [view, setView] = useState<View>("waterfall");
   const [query, setQuery] = useState("");
   const [marker, setMarker] = useState<Mark | "">("");
   const all = useMemo(() => flatten(trace.root), [trace.root]);
-  const firstTurn = all.find((node) => node.type === "turn");
-  const [selected, setSelected] = useState<string | null>(firstTurn?.id ?? trace.root.id);
+  const initial = target ? all.find(item => item.id === target) : undefined;
+  const firstTurn = all.find((node) => node.type === "turn" && (!initial || node.turn_id === initial.turn_id));
+  const [selected, setSelected] = useState<string | null>(target ? initial?.id ?? null : firstTurn?.id ?? trace.root.id);
+  const [focus, setFocus] = useState(initial ? initial.id : null);
   const [open, setOpen] = useState(() => new Set(all.filter((node) =>
     node.type === "task" || node.type === "stage" || node.type === "session" || node === firstTurn,
   ).map((node) => node.id)));
   const explorer = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!focus) return;
+    const entry = Array.from(explorer.current?.querySelectorAll<HTMLButtonElement>("[data-trace-entry]") ?? [])
+      .find(button => button.dataset.traceEntry === focus);
+    entry?.focus();
+    setFocus(null);
+  }, [focus]);
+  function jump(id: string) {
+    const item = all.find(entry => entry.id === id);
+    if (!item) return;
+    setQuery("");
+    setMarker("");
+    setView("waterfall");
+    setOpen(new Set(all.filter(entry => entry.type !== "op" &&
+      (entry.type !== "turn" || entry.turn_id === item.turn_id)).map(entry => entry.id)));
+    setSelected(id);
+    setFocus(id);
+  }
   const tooltip = useTooltip();
   const search = query.trim().toLocaleLowerCase(lang);
   const forcedOpen = !!(search || marker);
@@ -50,7 +74,7 @@ function RunTrace({ trace, lang }: { trace: Trace; lang: Lang }) {
       const currentOffset = node.offset_ms ?? offset;
       const expanded = forcedOpen || open.has(node.id);
       const searchable = [traceLabel(node, lang), operationLabel(node.kind ?? node.type, lang),
-        node.preview, node.model, node.source, node.context_id].filter(Boolean).join(" ").toLocaleLowerCase(lang);
+        node.model, node.source, node.context_id].filter(Boolean).join(" ").toLocaleLowerCase(lang);
       const matches = (!search || searchable.includes(search)) &&
         (!marker || ((node.type === "turn" || node.type === "op") && node[marker]));
       const descendants = expanded ? node.children.flatMap((child) =>
@@ -62,7 +86,7 @@ function RunTrace({ trace, lang }: { trace: Trace; lang: Lang }) {
   }, [trace.root, forcedOpen, open, search, marker, lang]);
   const node = all.find((candidate) => candidate.id === selected) ?? null;
   const maximum = Math.max(1, (trace.root.offset_ms ?? 0) + (trace.root.duration_ms ?? 0));
-  const viewNames = ["waterfall", "flamegraph", "findings"] as const;
+  const viewNames = ["waterfall", "xray", "whatif", "flamegraph", "findings"] as const;
   const expand = () => setOpen(new Set(all.filter((item) => item.children.length).map((item) => item.id)));
   const collapse = () => setOpen(new Set());
   function close() {
@@ -105,6 +129,7 @@ function RunTrace({ trace, lang }: { trace: Trace; lang: Lang }) {
           <span>{fmtUsd(trace.root.cost_usd)} {trace.root.cost_partial && <span className="badge amber">{t.partial}</span>}</span>
           {trace.sources?.map((source) => <span className="badge blue" key={source}>{source}</span>)}
         </div>
+        {local && <LiveDiagnostics runId={trace.id} lang={lang} />}
       </header>
       <div className="trace-body">
         <section className="trace-explorer" ref={explorer} tabIndex={0} aria-label={t.waterfall} onKeyDown={keyboard}>
@@ -123,6 +148,12 @@ function RunTrace({ trace, lang }: { trace: Trace; lang: Lang }) {
             </div>}
           </div>
           <div className="trace-scroll" role="group" aria-label={t[view]} tabIndex={0}>
+            {target && !initial && !selected && <p className="read-error" role="status">{lang === "ru"
+              ? "Запись по ссылке не найдена. Выберите ход в трассировке."
+              : "Linked entry not found. Select a turn in the Waterfall."}</p>}
+            {view === "waterfall" && <Problems items={trace.problems} lang={lang} jump={jump} />}
+            {view === "xray" && <ContextXRay all={all} selected={node} lang={lang} select={setSelected} jump={jump} />}
+            {view === "whatif" && <WhatIf runIds={trace.run_ids} all={all} lang={lang} jump={jump} />}
             {view === "waterfall" && <TraceWaterfall rows={rows} selected={selected} maximum={maximum} forcedOpen={forcedOpen}
               lang={lang} onSelect={(item) => setSelected(item.id)}
               onToggle={(id) => setOpen((current) => { const next = new Set(current); if (!next.delete(id)) next.add(id); return next; })} />}
@@ -142,7 +173,7 @@ function RunTrace({ trace, lang }: { trace: Trace; lang: Lang }) {
         <div className="inspector-slot" onKeyDown={(event) => {
           if (event.key === "Escape" && node) { event.preventDefault(); close(); }
         }}>
-          <NodeInspector node={node} lang={lang} onClose={close} />
+          <NodeInspector key={node?.id} node={node} problem={trace.problems?.find(item => item.target === node?.id)} lang={lang} onClose={close} />
         </div>
       </div>
       <HotkeysBar lang={lang} onExpand={expand} onCollapse={collapse} onClose={close} />

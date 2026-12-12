@@ -175,6 +175,8 @@ class BlockBurn:
     turns_alive: int = 0
     from_exec: bool = False
     content_hash: str | None = None
+    read_unverified: bool = False
+    read_blob_id: int | None = None
 
     @property
     def category(self) -> str:
@@ -331,6 +333,8 @@ def _archived_lifetimes(
                     from_exec=block.kind == "tool_call"
                     and block.token_count is not None,
                     content_hash=identity[3],
+                    read_unverified=block.kind == "file_read"
+                    and (REDACTED in text or block.token_count is not None),
                 )
                 blocks.append(existing)
                 if event is not None:
@@ -411,12 +415,17 @@ def _lifetimes(
             # Only expanded exec calls supply an allocated call-token count.
             from_exec=is_expanded_call(row),
             content_hash=row["content_hash"],
+            read_unverified=row["kind"] == "file_read" and not row["blob_id"],
+            read_blob_id=row["blob_id"] if row["kind"] == "file_read" else None,
         )
         key = block.tool_name, block.args_hash
         if block.kind == "tool_call" and block.tool_name:
             pending[key].append(block)
         elif block.kind in TOOL_OUTPUTS and pending[key]:
-            pending[key].popleft().is_error |= block.is_error
+            origin = pending[key].popleft()
+            origin.is_error |= block.is_error
+            if block.kind == "file_read" and origin.from_exec:
+                block.read_unverified = True
         blocks.append(block)
     blocks.sort(key=lambda block: block.first_seen_turn)
     return blocks
